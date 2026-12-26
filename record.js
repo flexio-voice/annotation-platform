@@ -7,6 +7,17 @@
    Security-hardened: frozen config, input sanitization, CSP
    ============================================================ */
 
+/* ====== SECURITY: anti-clickjacking (GitHub Pages can't send X-Frame-Options) ====== */
+try {
+  if (window.top !== window.self) {
+    document.documentElement.style.display = 'none';
+    window.top.location = window.self.location;
+  }
+} catch (e) {
+  /* cross-origin frame — blocked from reading top; hide content instead */
+  document.documentElement.style.display = 'none';
+}
+
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 
@@ -148,6 +159,25 @@ function setState(newState) {
   state = newState;
 }
 
+/* ====== JOIN FAILURE — single reset path, safe to call twice ====== */
+let joinFailTimer = null;
+
+function failJoin(msg) {
+  if (state !== STATE.CONNECTING || myRole !== 'guest') return;
+  if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
+  setState(STATE.IDLE);
+  setStatus(msg, 'error');
+  var btn = $('#joinBtn');
+  if (btn) { btn.disabled = false; btn.innerHTML = '\uD83D\uDD17 Join'; }
+  stopMeter();
+  if (localStream) {
+    try { localStream.getTracks().forEach(function(t){ t.stop(); }); } catch(e) {}
+    localStream = null;
+  }
+  destroyPeer();
+  showScreen('homeScreen');
+}
+
 /* ====== PEER SETUP WITH RETRY ====== */
 function initPeer(id, attempt) {
   attempt = attempt || 0;
@@ -190,6 +220,25 @@ function initPeer(id, attempt) {
           setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
         } else {
           reject(new Error('Connection error: ' + err.type));
+        }
+      });
+
+      /* Errors AFTER the peer is already open. The handler above returns
+         early once settled, so without this a 'peer-unavailable' (joining a
+         room that does not exist) was swallowed and the guest sat on
+         "Connecting..." until the 20s backstop. Fail fast instead. */
+      peer.on('error', function(err) {
+        if (!settled) return;
+        var type = err && err.type;
+        if (type === 'peer-unavailable') {
+          failJoin('Room nahi mila \u2014 code check karo');
+        } else if (type === 'network' || type === 'server-error') {
+          if (state === STATE.CONNECTING) failJoin('Server se connect nahi ho paya \u2014 internet check karo');
+          else setStatus('\u26A0 Network problem \u2014 reconnect ho raha hai', 'warning');
+        } else if (type === 'unavailable-id') {
+          failJoin('Ye room code pehle se use mein hai');
+        } else if (state === STATE.CONNECTING) {
+          failJoin('Connection error: ' + type);
         }
       });
 
@@ -972,17 +1021,11 @@ function handleJoinRoom() {
         }, 500);
       });
 
-      // Longer timeout for slow networks (20s instead of 15s)
-      setTimeout(function() {
-        if (state === STATE.CONNECTING) {
-          setStatus('Room nahi mila \u2014 code check karo', 'error');
-          setState(STATE.IDLE);
-          btn.disabled = false;
-          btn.innerHTML = '\uD83D\uDD17 Join';
-          stopMeter();
-          if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
-          destroyPeer();
-        }
+      // Backstop for slow networks — fast-fail above covers the usual case
+      if (joinFailTimer) clearTimeout(joinFailTimer);
+      joinFailTimer = setTimeout(function() {
+        joinFailTimer = null;
+        failJoin('Room nahi mila \u2014 code check karo');
       }, 20000);
     });
   }).catch(function(e) {
@@ -998,6 +1041,7 @@ function handleJoinRoom() {
 
 function onCallConnected() {
   if (state === STATE.CALL_ACTIVE || state === STATE.RECORDING) return;
+  if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
   setState(STATE.CALL_ACTIVE);
   showScreen('callScreen');
   setStatus('Connected \u2014 baat karo!', 'success');
@@ -1353,6 +1397,11 @@ function init() {
   $('#downloadBtn').onclick = downloadWAV;
   $('#uploadToAnnotateBtn').onclick = goToAnnotationPlatform;
   $('#reRecordBtn').onclick = handleReRecord;
+
+  /* CSP-safe bindings — these were inline onclick attributes before */
+  $('#setupSaveBtn').onclick = saveProfile;
+  $('#profileChip').onclick = showSetupScreen;
+  $('#directUploadBtn').onclick = function() { window.location.href = 'index.html'; };
 }
 
 document.addEventListener('DOMContentLoaded', init);
@@ -1360,3 +1409,64 @@ document.addEventListener('DOMContentLoaded', init);
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(function(){});
 }
+
+
+/* ====== AI BACKGROUND WAVEFORM (CSP-safe: external file) ====== */
+(function(){
+    var c=document.getElementById('bgWaveform');
+    if(!c||!c.getContext) return;
+    var x=c.getContext('2d');
+    if(!x) return;
+    if(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    function resize(){c.width=window.innerWidth;c.height=window.innerHeight;}
+    resize(); window.addEventListener('resize',resize);
+    var t=0;
+    function draw(){
+      x.clearRect(0,0,c.width,c.height);
+      var w=c.width, h=c.height, mid=h*0.45;
+      // Waveform 1 — slow, wide (indigo)
+      x.beginPath();
+      x.strokeStyle='rgba(99,102,241,0.50)';
+      x.lineWidth=2.5;
+      x.shadowBlur=16; x.shadowColor='rgba(99,102,241,0.5)';
+      for(var i=0;i<w;i+=2){
+        var y=mid+Math.sin(i*0.008+t*0.4)*38+Math.sin(i*0.003+t*0.2)*26;
+        i===0?x.moveTo(i,y):x.lineTo(i,y);
+      }
+      x.stroke();
+      // Waveform 2 — faster, tighter (cyan)
+      x.beginPath();
+      x.strokeStyle='rgba(6,182,212,0.38)';
+      x.lineWidth=2;
+      x.shadowColor='rgba(6,182,212,0.45)';
+      for(var i=0;i<w;i+=2){
+        var y=mid+50+Math.sin(i*0.012+t*0.6)*26+Math.cos(i*0.005+t*0.3)*18;
+        i===0?x.moveTo(i,y):x.lineTo(i,y);
+      }
+      x.stroke();
+      // Waveform 3 — bottom (violet)
+      x.beginPath();
+      x.strokeStyle='rgba(139,92,246,0.32)';
+      x.lineWidth=2;
+      x.shadowColor='rgba(139,92,246,0.4)';
+      for(var i=0;i<w;i+=3){
+        var y=h*0.72+Math.sin(i*0.006+t*0.5)*30+Math.sin(i*0.015+t*0.8)*14;
+        i===0?x.moveTo(i,y):x.lineTo(i,y);
+      }
+      x.stroke();
+      // Waveform 4 — top accent
+      x.beginPath();
+      x.strokeStyle='rgba(99,102,241,0.26)';
+      x.lineWidth=1.5;
+      x.shadowColor='rgba(99,102,241,0.3)';
+      for(var i=0;i<w;i+=3){
+        var y=h*0.18+Math.sin(i*0.009-t*0.45)*22+Math.cos(i*0.004-t*0.25)*14;
+        i===0?x.moveTo(i,y):x.lineTo(i,y);
+      }
+      x.stroke();
+      x.shadowBlur=0;
+      t+=0.016;
+      requestAnimationFrame(draw);
+    }
+    draw();
+  })();
