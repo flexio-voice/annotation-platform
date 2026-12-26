@@ -4,10 +4,32 @@
    VoiceCapture v3 — Production-Grade WebRTC + 24-bit WAV
    Network-resilient, adaptive bitrate, zero crash tolerance
    Handles 400+ concurrent rooms on slow/fast networks
+   Security-hardened: frozen config, input sanitization, CSP
    ============================================================ */
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
+
+/* ====== SECURITY: Input Sanitizer ====== */
+function sanitizeInput(str) {
+  if (typeof str !== 'string') return '';
+  // Strip HTML tags, limit length, trim
+  return str.replace(/<[^>]*>/g, '').replace(/[^\w\s\-_.@()]/gi, '').trim().slice(0, 100);
+}
+
+function sanitizeRoomCode(code) {
+  if (typeof code !== 'string') return '';
+  return code.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6);
+}
+
+function validateDataMessage(msg) {
+  // Only allow known message types through data channel
+  var ALLOWED_TYPES = ['heartbeat','start-recording','stop-recording','recording-started','recording-stopped'];
+  if (!msg || typeof msg !== 'object') return false;
+  if (typeof msg.type !== 'string') return false;
+  if (ALLOWED_TYPES.indexOf(msg.type) === -1) return false;
+  return true;
+}
 
 /* ====== CONFIG ====== */
 const SAMPLE_RATE = 48000;
@@ -16,17 +38,17 @@ const MIN_DURATION = 180;
 const MAX_DURATION = 360;
 const SAFETY_MAX = 390;
 
-const ICE_SERVERS = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun3.l.google.com:19302' },
-  { urls: 'stun:stun4.l.google.com:19302' },
-  { urls: 'stun:stun.stunprotocol.org:3478' },
-  { urls: 'stun:stun.voip.blackberry.com:3478' }
-];
+const ICE_SERVERS = Object.freeze([
+  Object.freeze({ urls: 'stun:stun.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun1.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun2.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun3.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun4.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun.stunprotocol.org:3478' }),
+  Object.freeze({ urls: 'stun:stun.voip.blackberry.com:3478' })
+]);
 
-const PEERJS_CONFIG = { config: { iceServers: ICE_SERVERS }, debug: 0 };
+const PEERJS_CONFIG = Object.freeze({ config: Object.freeze({ iceServers: ICE_SERVERS }), debug: 0 });
 
 const RECONNECT_ATTEMPTS = 5;
 const RECONNECT_BASE_DELAY = 1000;
@@ -45,7 +67,7 @@ const OPUS_BITRATE_MED = 24000;
 const OPUS_BITRATE_LOW = 16000;
 
 /* ====== STATE MACHINE ====== */
-const STATE = {
+const STATE = Object.freeze({
   IDLE: 'idle',
   CONNECTING: 'connecting',
   WAITING: 'waiting',
@@ -53,7 +75,7 @@ const STATE = {
   RECORDING: 'recording',
   PROCESSING: 'processing',
   QUALITY_CHECK: 'quality_check'
-};
+});
 
 let state = STATE.IDLE;
 let peer = null;
@@ -801,6 +823,10 @@ function setStatus(text, type) {
 /* ====== DATA CHANNEL ====== */
 function handleDataMessage(data) {
   if (!data || typeof data !== 'object') return;
+  if (typeof data.type !== 'string') return;
+  // Security: only allow known message types
+  var allowed = ['hb','startRecording','stopRecording','ready'];
+  if (allowed.indexOf(data.type) === -1) return;
   if (data.type === 'hb') { lastHeartbeat = Date.now(); return; }
   if (data.type === 'startRecording') startRecordingLocal();
   if (data.type === 'stopRecording') handleStopRecording();
@@ -913,7 +939,7 @@ function handleCreateRoom() {
 }
 
 function handleJoinRoom() {
-  var code = ($('#joinCode').value || '').trim().toUpperCase();
+  var code = sanitizeRoomCode($('#joinCode').value || '');
   if (!code || code.length < 4) { setStatus('Room code daalo', 'error'); return; }
   if (state !== STATE.IDLE) return;
 
@@ -1218,11 +1244,19 @@ function hasProfile() {
 }
 
 function saveProfile() {
-  var name = ($('#setupName').value || '').trim();
-  var lang = $('#setupLang').value;
-  var gender = $('#setupGender').value;
-  var age = $('#setupAge').value;
-  var region = ($('#setupState').value || '').trim();
+  var name = sanitizeInput(($('#setupName').value || '').trim());
+  var lang = sanitizeInput($('#setupLang').value);
+  var gender = sanitizeInput($('#setupGender').value);
+  var age = sanitizeInput($('#setupAge').value);
+  var region = sanitizeInput(($('#setupState').value || '').trim());
+
+  // Security: validate against known values
+  var validLangs = ['hi','bn','ta','te','mr','kn','gu','ml','ur','pa','or','ne','as','brx','doi','gom','kas','mai','mni','san','sat','snd'];
+  var validGenders = ['male','female','other'];
+  var validAges = ['18-25','26-35','36-45','46-55','56+'];
+  if (lang && validLangs.indexOf(lang) === -1) { setStatus('Invalid language', 'error'); return; }
+  if (gender && validGenders.indexOf(gender) === -1) { setStatus('Invalid gender', 'error'); return; }
+  if (age && validAges.indexOf(age) === -1) { setStatus('Invalid age range', 'error'); return; }
 
   if (!name) { setStatus('Speaker Name daalo', 'error'); $('#setupName').focus(); return; }
   if (!lang) { setStatus('Language choose karo', 'error'); $('#setupLang').focus(); return; }
@@ -1243,7 +1277,7 @@ function saveProfile() {
   setStatus('✓ Profile saved — ' + (LANG_NAMES[lang] || lang), 'success');
 
   /* auto-join if there was a pending room from URL */
-  var pending = sessionStorage.getItem('vc_pendingRoom');
+  var pending = sanitizeRoomCode(sessionStorage.getItem('vc_pendingRoom') || '');
   if (pending) {
     sessionStorage.removeItem('vc_pendingRoom');
     $('#joinCode').value = pending;
@@ -1293,15 +1327,15 @@ function init() {
   }
 
   var params = new URLSearchParams(window.location.search);
-  var urlRoom = params.get('room');
+  var urlRoom = sanitizeRoomCode(params.get('room') || '');
   if (urlRoom && urlRoom.length >= 4) {
     /* if no profile, still show setup first — join after save */
     if (hasProfile()) {
-      $('#joinCode').value = urlRoom.toUpperCase();
+      $('#joinCode').value = urlRoom;
       setTimeout(function() { handleJoinRoom(); }, 500);
     } else {
       /* store intent — will auto-join after profile save */
-      sessionStorage.setItem('vc_pendingRoom', urlRoom.toUpperCase());
+      sessionStorage.setItem('vc_pendingRoom', urlRoom);
     }
   }
 

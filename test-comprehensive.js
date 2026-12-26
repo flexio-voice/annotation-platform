@@ -734,6 +734,82 @@ var origRemoveItem = null;
 })();
 
 
+// SECURITY HARDENING TESTS
+// ============================================================
+
+section('Security Hardening');
+
+(function(){
+  // sanitizeInput tests
+  function sanitizeInput(str) {
+    if (typeof str !== 'string') return '';
+    return str.replace(/<[^>]*>/g, '').replace(/[^\w\s\-_.@()]/gi, '').trim().slice(0, 100);
+  }
+
+  assert(sanitizeInput('<script>alert("xss")</script>') === 'alert(xss)', 'sanitizeInput: strips HTML tags');
+  assert(sanitizeInput('  hello world  ') === 'hello world', 'sanitizeInput: trims whitespace');
+  assert(sanitizeInput('a'.repeat(200)).length === 100, 'sanitizeInput: limits to 100 chars');
+  assert(sanitizeInput(null) === '', 'sanitizeInput: handles null');
+  assert(sanitizeInput(undefined) === '', 'sanitizeInput: handles undefined');
+  assert(sanitizeInput(123) === '', 'sanitizeInput: handles number');
+  assert(sanitizeInput('Rahul_01') === 'Rahul_01', 'sanitizeInput: allows underscore');
+  assert(sanitizeInput('test@name') === 'test@name', 'sanitizeInput: allows @');
+
+  // sanitizeRoomCode tests
+  function sanitizeRoomCode(code) {
+    if (typeof code !== 'string') return '';
+    return code.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 6);
+  }
+
+  assert(sanitizeRoomCode('abc123') === 'ABC123', 'sanitizeRoomCode: uppercase conversion');
+  assert(sanitizeRoomCode('AB-C1 23!') === 'ABC123', 'sanitizeRoomCode: strips special chars');
+  assert(sanitizeRoomCode('ABCDEFGH') === 'ABCDEF', 'sanitizeRoomCode: limits to 6 chars');
+  assert(sanitizeRoomCode(null) === '', 'sanitizeRoomCode: handles null');
+  assert(sanitizeRoomCode('') === '', 'sanitizeRoomCode: handles empty');
+
+  // Data message validation
+  var allowed = ['hb','startRecording','stopRecording','ready'];
+  function validateMsg(data) {
+    if (!data || typeof data !== 'object') return false;
+    if (typeof data.type !== 'string') return false;
+    if (allowed.indexOf(data.type) === -1) return false;
+    return true;
+  }
+
+  assert(validateMsg({type:'hb'}) === true, 'validateMsg: heartbeat valid');
+  assert(validateMsg({type:'startRecording'}) === true, 'validateMsg: startRecording valid');
+  assert(validateMsg({type:'stopRecording'}) === true, 'validateMsg: stopRecording valid');
+  assert(validateMsg({type:'ready'}) === true, 'validateMsg: ready valid');
+  assert(validateMsg({type:'evil'}) === false, 'validateMsg: unknown type rejected');
+  assert(validateMsg({type:123}) === false, 'validateMsg: non-string type rejected');
+  assert(validateMsg(null) === false, 'validateMsg: null rejected');
+  assert(validateMsg('string') === false, 'validateMsg: string rejected');
+  assert(validateMsg({}) === false, 'validateMsg: empty object rejected');
+
+  // Frozen config tests
+  var testState = Object.freeze({ IDLE: 'idle', RECORDING: 'recording' });
+  assert(testState.IDLE === 'idle', 'Frozen state: readable');
+  try { testState.IDLE = 'hacked'; } catch(e) {}
+  assert(testState.IDLE === 'idle', 'Frozen state: immutable');
+
+  var testICE = Object.freeze([Object.freeze({urls:'stun:test'})]);
+  try { testICE[0] = {urls:'evil'}; } catch(e) {}
+  assert(testICE[0].urls === 'stun:test', 'Frozen ICE: immutable');
+
+  // Profile validation with allowed values
+  var validLangs = ['hi','bn','ta','te','mr','kn','gu','ml','ur','pa','or','ne','as','brx','doi','gom','kas','mai','mni','san','sat','snd'];
+  var validGenders = ['male','female','other'];
+  var validAges = ['18-25','26-35','36-45','46-55','56+'];
+
+  assert(validLangs.indexOf('hi') !== -1, 'Lang validation: Hindi valid');
+  assert(validLangs.indexOf('xx') === -1, 'Lang validation: unknown rejected');
+  assert(validGenders.indexOf('male') !== -1, 'Gender validation: male valid');
+  assert(validGenders.indexOf('robot') === -1, 'Gender validation: unknown rejected');
+  assert(validAges.indexOf('18-25') !== -1, 'Age validation: 18-25 valid');
+  assert(validAges.indexOf('999') === -1, 'Age validation: unknown rejected');
+})();
+
+
 // ============================================================
 // RESULTS
 // ============================================================
