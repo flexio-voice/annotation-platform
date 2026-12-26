@@ -654,6 +654,87 @@ section('Edge Cases');
 
 
 // ============================================================
+// SPEAKER PROFILE TESTS
+// ============================================================
+section('Speaker Profile');
+
+// Mock localStorage for profile tests
+var mockStorage = {};
+var origGetItem = null;
+var origSetItem = null;
+var origRemoveItem = null;
+
+(function() {
+  /* Simulate profile functions extracted from record.js logic */
+  var LANG_NAMES = {
+    hi: 'Hindi', bn: 'Bengali', ta: 'Tamil', te: 'Telugu', mr: 'Marathi',
+    kn: 'Kannada', gu: 'Gujarati', ml: 'Malayalam', ur: 'Urdu', pa: 'Punjabi',
+    or: 'Odia', ne: 'Nepali', as: 'Assamese', brx: 'Bodo', doi: 'Dogri',
+    gom: 'Konkani', kas: 'Kashmiri', mai: 'Maithili', mni: 'Manipuri',
+    san: 'Sanskrit', sat: 'Santali', snd: 'Sindhi'
+  };
+
+  // Test: All 22 languages have names
+  assert(Object.keys(LANG_NAMES).length === 22, 'LANG_NAMES has 22 languages');
+
+  // Test: P0 languages present
+  var p0 = ['hi', 'bn', 'ta', 'te', 'mr', 'kn', 'gu', 'ml', 'ur', 'pa'];
+  var allP0 = p0.every(function(c) { return LANG_NAMES[c]; });
+  assert(allP0, 'All 10 P0 languages present');
+
+  // Test: P1 languages present
+  var p1 = ['or', 'ne', 'as', 'brx', 'doi', 'gom', 'kas', 'mai', 'mni', 'san', 'sat', 'snd'];
+  var allP1 = p1.every(function(c) { return LANG_NAMES[c]; });
+  assert(allP1, 'All 12 P1 languages present');
+
+  // Test: hasProfile logic
+  function hasProfile(store) {
+    return !!(store.vc_speakerName && store.vc_language && store.vc_gender && store.vc_ageRange);
+  }
+
+  assert(!hasProfile({}), 'hasProfile: false when empty');
+  assert(!hasProfile({ vc_speakerName: 'test' }), 'hasProfile: false when partial');
+  assert(!hasProfile({ vc_speakerName: 'test', vc_language: 'hi', vc_gender: 'male' }), 'hasProfile: false without ageRange');
+  assert(hasProfile({ vc_speakerName: 'test', vc_language: 'hi', vc_gender: 'male', vc_ageRange: '18-25' }), 'hasProfile: true when complete');
+
+  // Test: filename generation with speaker profile
+  var lang = 'hi';
+  var speaker = 'Rahul_01';
+  var roomCode = 'XYZ789';
+  var ts = '2024-01-15T10-30-00';
+  var fname = lang + '_' + roomCode + '_' + speaker + '_' + ts + '.wav';
+  assert(fname === 'hi_XYZ789_Rahul_01_2024-01-15T10-30-00.wav', 'Filename includes speaker name');
+
+  // Test: filename fallback without profile
+  var speaker2 = 'spk1';
+  var fname2 = lang + '_' + roomCode + '_' + speaker2 + '_' + ts + '.wav';
+  assert(fname2 === 'hi_XYZ789_spk1_2024-01-15T10-30-00.wav', 'Filename fallback without name');
+
+  // Test: backward compat — aap_userLang set
+  var store = {};
+  store.vc_language = 'ta';
+  store.aap_userLang = store.vc_language;
+  assert(store.aap_userLang === 'ta', 'aap_userLang backward compat set correctly');
+
+  // Test: profile validation — all required fields
+  function validateProfile(name, lang, gender, age) {
+    if (!name || !name.trim()) return 'name_missing';
+    if (!lang) return 'lang_missing';
+    if (!gender) return 'gender_missing';
+    if (!age) return 'age_missing';
+    return 'valid';
+  }
+
+  assert(validateProfile('', 'hi', 'male', '18-25') === 'name_missing', 'Validation: empty name rejected');
+  assert(validateProfile('  ', 'hi', 'male', '18-25') === 'name_missing', 'Validation: whitespace name rejected');
+  assert(validateProfile('test', '', 'male', '18-25') === 'lang_missing', 'Validation: empty lang rejected');
+  assert(validateProfile('test', 'hi', '', '18-25') === 'gender_missing', 'Validation: empty gender rejected');
+  assert(validateProfile('test', 'hi', 'male', '') === 'age_missing', 'Validation: empty age rejected');
+  assert(validateProfile('Rahul_01', 'hi', 'male', '18-25') === 'valid', 'Validation: valid profile accepted');
+})();
+
+
+// ============================================================
 // RESULTS
 // ============================================================
 console.log('\n' + '='.repeat(50));

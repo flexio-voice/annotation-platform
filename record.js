@@ -1079,9 +1079,10 @@ function showQualityCheck(analysis, samples) {
 function downloadWAV() {
   if (!wavBlob) { setStatus('WAV ready nahi hai', 'error'); return; }
   try {
-    var lang = localStorage.getItem('aap_userLang') || 'unknown';
+    var lang = localStorage.getItem('vc_language') || localStorage.getItem('aap_userLang') || 'unknown';
+    var speaker = localStorage.getItem('vc_speakerName') || (myRole === 'host' ? 'spk1' : 'spk2');
     var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    var fname = lang + '_' + roomCode + '_' + (myRole === 'host' ? 'spk1' : 'spk2') + '_' + ts + '.wav';
+    var fname = lang + '_' + roomCode + '_' + speaker + '_' + ts + '.wav';
     var url = URL.createObjectURL(wavBlob);
     var a = document.createElement('a');
     a.href = url; a.download = fname;
@@ -1202,15 +1203,106 @@ window.addEventListener('offline', function() {
   }
 }, { passive: true });
 
+/* ====== SPEAKER PROFILE ====== */
+var PROFILE_KEYS = ['vc_speakerName', 'vc_language', 'vc_gender', 'vc_ageRange', 'vc_state'];
+var LANG_NAMES = {
+  hi: 'Hindi', bn: 'Bengali', ta: 'Tamil', te: 'Telugu', mr: 'Marathi',
+  kn: 'Kannada', gu: 'Gujarati', ml: 'Malayalam', ur: 'Urdu', pa: 'Punjabi',
+  or: 'Odia', ne: 'Nepali', as: 'Assamese', brx: 'Bodo', doi: 'Dogri',
+  gom: 'Konkani', kas: 'Kashmiri', mai: 'Maithili', mni: 'Manipuri',
+  san: 'Sanskrit', sat: 'Santali', snd: 'Sindhi'
+};
+
+function hasProfile() {
+  return !!(localStorage.getItem('vc_speakerName') && localStorage.getItem('vc_language') && localStorage.getItem('vc_gender') && localStorage.getItem('vc_ageRange'));
+}
+
+function saveProfile() {
+  var name = ($('#setupName').value || '').trim();
+  var lang = $('#setupLang').value;
+  var gender = $('#setupGender').value;
+  var age = $('#setupAge').value;
+  var region = ($('#setupState').value || '').trim();
+
+  if (!name) { setStatus('Speaker Name daalo', 'error'); $('#setupName').focus(); return; }
+  if (!lang) { setStatus('Language choose karo', 'error'); $('#setupLang').focus(); return; }
+  if (!gender) { setStatus('Gender select karo', 'error'); $('#setupGender').focus(); return; }
+  if (!age) { setStatus('Age range select karo', 'error'); $('#setupAge').focus(); return; }
+
+  localStorage.setItem('vc_speakerName', name);
+  localStorage.setItem('vc_language', lang);
+  localStorage.setItem('vc_gender', gender);
+  localStorage.setItem('vc_ageRange', age);
+  localStorage.setItem('vc_state', region);
+
+  /* backward compat — annotation platform reads this key */
+  localStorage.setItem('aap_userLang', lang);
+
+  updateProfileChip();
+  showScreen('homeScreen');
+  setStatus('✓ Profile saved — ' + (LANG_NAMES[lang] || lang), 'success');
+
+  /* auto-join if there was a pending room from URL */
+  var pending = sessionStorage.getItem('vc_pendingRoom');
+  if (pending) {
+    sessionStorage.removeItem('vc_pendingRoom');
+    $('#joinCode').value = pending;
+    setTimeout(function() { handleJoinRoom(); }, 500);
+  }
+}
+
+function showSetupScreen() {
+  /* populate existing values if editing */
+  var n = localStorage.getItem('vc_speakerName');
+  var l = localStorage.getItem('vc_language');
+  var g = localStorage.getItem('vc_gender');
+  var a = localStorage.getItem('vc_ageRange');
+  var s = localStorage.getItem('vc_state');
+  if (n) $('#setupName').value = n;
+  if (l) $('#setupLang').value = l;
+  if (g) $('#setupGender').value = g;
+  if (a) $('#setupAge').value = a;
+  if (s) $('#setupState').value = s;
+
+  showScreen('setupScreen');
+  setStatus('Profile setup karo', 'info');
+}
+
+function updateProfileChip() {
+  var chip = $('#profileChip');
+  if (!chip) return;
+  if (hasProfile()) {
+    var name = localStorage.getItem('vc_speakerName') || '';
+    var lang = localStorage.getItem('vc_language') || '';
+    $('#chipName').textContent = name;
+    $('#chipLang').textContent = LANG_NAMES[lang] || lang;
+    chip.style.display = 'flex';
+  } else {
+    chip.style.display = 'none';
+  }
+}
+
 /* ====== INIT ====== */
 function init() {
-  showScreen('homeScreen');
+  /* check profile first */
+  if (hasProfile()) {
+    updateProfileChip();
+    showScreen('homeScreen');
+  } else {
+    showSetupScreen();
+  }
 
   var params = new URLSearchParams(window.location.search);
   var urlRoom = params.get('room');
   if (urlRoom && urlRoom.length >= 4) {
-    $('#joinCode').value = urlRoom.toUpperCase();
-    setTimeout(function() { handleJoinRoom(); }, 500);
+    /* if no profile, still show setup first — join after save */
+    if (hasProfile()) {
+      $('#joinCode').value = urlRoom.toUpperCase();
+      setTimeout(function() { handleJoinRoom(); }, 500);
+    } else {
+      /* store intent — will auto-join after profile save */
+      sessionStorage.setItem('vc_pendingRoom', urlRoom.toUpperCase());
+    }
   }
 
   $('#createBtn').onclick = handleCreateRoom;
