@@ -526,6 +526,44 @@
       padding-top: 3px;
     }
 
+    /* ====== NETWORK QUALITY ====== */
+    .net-quality {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--bg);
+      border-radius: 20px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }
+    .net-bars {
+      display: flex;
+      gap: 2px;
+      align-items: flex-end;
+      height: 14px;
+    }
+    .net-bars span {
+      width: 4px;
+      border-radius: 1px;
+      background: var(--bg3);
+      transition: background 0.3s, height 0.3s;
+    }
+    .net-bars span:nth-child(1) { height: 4px; }
+    .net-bars span:nth-child(2) { height: 7px; }
+    .net-bars span:nth-child(3) { height: 10px; }
+    .net-bars span:nth-child(4) { height: 14px; }
+    .net-quality.net-good .net-bars span { background: var(--green); }
+    .net-quality.net-ok .net-bars span:nth-child(1),
+    .net-quality.net-ok .net-bars span:nth-child(2),
+    .net-quality.net-ok .net-bars span:nth-child(3) { background: var(--yellow); }
+    .net-quality.net-poor .net-bars span:nth-child(1),
+    .net-quality.net-poor .net-bars span:nth-child(2) { background: var(--red); }
+    .net-quality.net-dead .net-bars span:nth-child(1) { background: var(--red); }
+    .net-label { color: var(--text2); }
+    .net-stats { color: var(--text2); font-size: 11px; font-family: 'SF Mono', monospace; }
+
     /* ====== AUDIO ELEMENT ====== */
     #remoteAudio { display: none; }
 
@@ -666,6 +704,13 @@
 
     <!-- ===== CALL SCREEN ===== -->
     <div id="callScreen" class="screen" style="display:none;">
+      <!-- NETWORK QUALITY -->
+      <div id="netQuality" class="net-quality net-good" style="display:none;">
+        <div class="net-bars"><span></span><span></span><span></span><span></span></div>
+        <span class="net-label" id="netLabel">Good</span>
+        <span class="net-stats" id="netStats"></span>
+      </div>
+
       <div class="call-status">
         <div class="call-avatar">📞</div>
         <h3>Connected!</h3>
@@ -696,6 +741,13 @@
 
     <!-- ===== RECORDING SCREEN ===== -->
     <div id="recordingScreen" class="screen" style="display:none;">
+      <!-- NETWORK QUALITY (mirror) -->
+      <div id="netQuality2" class="net-quality net-good" style="display:none;">
+        <div class="net-bars"><span></span><span></span><span></span><span></span></div>
+        <span class="net-label" id="netLabel2">Good</span>
+        <span class="net-stats" id="netStats2"></span>
+      </div>
+
       <div class="rec-header">
         <div class="rec-indicator"></div>
         <div id="recTimer" class="rec-timer">0:00.0</div>

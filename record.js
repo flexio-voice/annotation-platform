@@ -1,8 +1,9 @@
 "use strict";
 
 /* ============================================================
-   VoiceCapture v2 — Production-Grade WebRTC + 24-bit WAV
-   Handles 400+ concurrent rooms, zero crash tolerance
+   VoiceCapture v3 — Production-Grade WebRTC + 24-bit WAV
+   Network-resilient, adaptive bitrate, zero crash tolerance
+   Handles 400+ concurrent rooms on slow/fast networks
    ============================================================ */
 
 const $ = s => document.querySelector(s);
@@ -31,6 +32,17 @@ const RECONNECT_ATTEMPTS = 5;
 const RECONNECT_BASE_DELAY = 1000;
 const HEARTBEAT_INTERVAL = 5000;
 const HEARTBEAT_TIMEOUT = 15000;
+
+/* Network quality thresholds */
+const NET_GOOD_RTT = 150;
+const NET_OK_RTT = 300;
+const NET_GOOD_LOSS = 2;
+const NET_OK_LOSS = 8;
+
+/* Opus bitrate adaptation */
+const OPUS_BITRATE_HIGH = 48000;
+const OPUS_BITRATE_MED = 24000;
+const OPUS_BITRATE_LOW = 16000;
 
 /* ====== STATE MACHINE ====== */
 const STATE = {
@@ -63,10 +75,13 @@ let isRecording = false;
 let recordingStartTime = 0;
 let timerInterval = null;
 
-/* Meters */
+/* Meters — cached DOM refs for performance */
 let meterCtx = null;
 let meterAnalyser = null;
-let meterInterval = null;
+let meterRaf = null;
+let meterData = null;
+let cachedLevelBars = null;
+let cachedLevelVals = null;
 
 /* Heartbeat */
 let heartbeatInterval = null;
@@ -81,6 +96,16 @@ let playbackOffset = 0;
 let isPlaying = false;
 let playbackRaf = null;
 let recordedSamplesCache = null;
+
+/* Network Quality */
+let netStatsInterval = null;
+let currentNetQuality = 'good'; // good | ok | poor | dead
+let lastBytesReceived = 0;
+let lastBytesSent = 0;
+let lastStatsTimestamp = 0;
+let pendingDataMessages = []; // buffer for brief disconnects
+let iceRestartAttempts = 0;
+const MAX_ICE_RESTARTS = 3;
 
 /* ====== ROOM CODE — 6 chars alphanumeric (2.1B combos) ====== */
 function generateRoomCode() {
@@ -102,34 +127,34 @@ function setState(newState) {
 }
 
 /* ====== PEER SETUP WITH RETRY ====== */
-async function initPeer(id, attempt) {
+function initPeer(id, attempt) {
   attempt = attempt || 0;
-  return new Promise((resolve, reject) => {
+  return new Promise(function(resolve, reject) {
     try {
       if (peer) { try { peer.destroy(); } catch(e) {} peer = null; }
       peer = new Peer(id, PEERJS_CONFIG);
-      let settled = false;
+      var settled = false;
 
-      const timer = setTimeout(() => {
+      var timer = setTimeout(function() {
         if (settled) return;
         settled = true;
         if (attempt < RECONNECT_ATTEMPTS) {
-          const delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt);
+          var delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt);
           try { peer.destroy(); } catch(e) {}
-          setTimeout(() => initPeer(id, attempt + 1).then(resolve).catch(reject), delay);
+          setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
         } else {
           reject(new Error('Server se connect nahi ho paya — internet check karo'));
         }
-      }, 10000);
+      }, 10000 + (attempt * 5000)); // longer timeout on retries for slow networks
 
-      peer.on('open', () => {
+      peer.on('open', function() {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         resolve(peer);
       });
 
-      peer.on('error', (err) => {
+      peer.on('error', function(err) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -140,15 +165,15 @@ async function initPeer(id, attempt) {
         } else if ((err.type === 'network' || err.type === 'server-error') && attempt < RECONNECT_ATTEMPTS) {
           var delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt);
           try { peer.destroy(); } catch(e) {}
-          setTimeout(() => initPeer(id, attempt + 1).then(resolve).catch(reject), delay);
+          setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
         } else {
           reject(new Error('Connection error: ' + err.type));
         }
       });
 
-      peer.on('disconnected', () => {
+      peer.on('disconnected', function() {
         if (peer && !peer.destroyed && state !== STATE.IDLE) {
-          setTimeout(() => { try { peer.reconnect(); } catch(e) {} }, 2000);
+          setTimeout(function() { try { peer.reconnect(); } catch(e) {} }, 2000);
         }
       });
 
@@ -160,57 +185,90 @@ async function initPeer(id, attempt) {
 
 function destroyPeer() {
   stopHeartbeat();
+  stopNetStats();
   if (conn) { try { conn.close(); } catch(e) {} conn = null; }
   if (mediaConn) { try { mediaConn.close(); } catch(e) {} mediaConn = null; }
   if (peer) { try { peer.destroy(); } catch(e) {} peer = null; }
+  pendingDataMessages = [];
+  iceRestartAttempts = 0;
 }
 
 /* ====== MIC ACCESS WITH FALLBACK ====== */
-async function getMic() {
+function getMic() {
   var configs = [
     { audio: { sampleRate: { ideal: SAMPLE_RATE }, channelCount: { exact: 1 }, echoCancellation: true, noiseSuppression: false, autoGainControl: true } },
     { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false } },
     { audio: true }
   ];
-  var lastErr;
-  for (var i = 0; i < configs.length; i++) {
-    try {
-      var stream = await navigator.mediaDevices.getUserMedia(configs[i]);
-      if (stream.getAudioTracks().length === 0) { stream.getTracks().forEach(function(t){t.stop()}); continue; }
+  var idx = 0;
+
+  function tryNext() {
+    if (idx >= configs.length) {
+      return Promise.reject(new Error('Mic access fail'));
+    }
+    return navigator.mediaDevices.getUserMedia(configs[idx]).then(function(stream) {
+      if (stream.getAudioTracks().length === 0) {
+        stream.getTracks().forEach(function(t) { t.stop(); });
+        idx++;
+        return tryNext();
+      }
       return stream;
-    } catch(e) { lastErr = e; }
+    }).catch(function(e) {
+      if (e.name === 'NotAllowedError') throw new Error('Mic permission denied — browser settings mein allow karo');
+      if (e.name === 'NotFoundError') throw new Error('Mic nahi mila — headset connect karo');
+      idx++;
+      return tryNext();
+    });
   }
-  if (lastErr && lastErr.name === 'NotAllowedError') throw new Error('Mic permission denied — browser settings mein allow karo');
-  if (lastErr && lastErr.name === 'NotFoundError') throw new Error('Mic nahi mila — headset connect karo');
-  throw new Error('Mic access fail: ' + (lastErr ? lastErr.message : 'unknown'));
+  return tryNext();
 }
 
-/* ====== AUDIO METER ====== */
+/* ====== AUDIO METER (rAF-based for performance) ====== */
 function startMeter(stream) {
   try {
     meterCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
     meterAnalyser = meterCtx.createAnalyser();
     meterAnalyser.fftSize = 512;
     meterCtx.createMediaStreamSource(stream).connect(meterAnalyser);
-    var data = new Uint8Array(meterAnalyser.frequencyBinCount);
-    meterInterval = setInterval(function() {
-      try {
-        meterAnalyser.getByteFrequencyData(data);
-        var sum = 0;
-        for (var i = 0; i < data.length; i++) sum += data[i];
-        var pct = Math.min(100, (sum / data.length / 128) * 100);
-        var color = pct > 80 ? '#ef4444' : pct > 50 ? '#f59e0b' : '#22c55e';
-        $$('.level-bar').forEach(function(b) { b.style.width = pct + '%'; b.style.background = color; });
-        $$('[id^="levelVal"]').forEach(function(v) { v.textContent = Math.round(pct) + '%'; });
-      } catch(e) {}
-    }, 60);
+    meterData = new Uint8Array(meterAnalyser.frequencyBinCount);
+    cachedLevelBars = null;
+    cachedLevelVals = null;
+    meterTick();
   } catch(e) {}
 }
 
+function meterTick() {
+  if (!meterAnalyser) return;
+  try {
+    meterAnalyser.getByteFrequencyData(meterData);
+    var sum = 0, len = meterData.length;
+    for (var i = 0; i < len; i++) sum += meterData[i];
+    var pct = Math.min(100, (sum / len / 128) * 100);
+    var color = pct > 80 ? '#ef4444' : pct > 50 ? '#f59e0b' : '#22c55e';
+
+    // Cache DOM refs on first use
+    if (!cachedLevelBars) cachedLevelBars = $$('.level-bar');
+    if (!cachedLevelVals) cachedLevelVals = $$('[id^="levelVal"]');
+
+    for (var j = 0; j < cachedLevelBars.length; j++) {
+      cachedLevelBars[j].style.width = pct + '%';
+      cachedLevelBars[j].style.background = color;
+    }
+    var pctStr = Math.round(pct) + '%';
+    for (var k = 0; k < cachedLevelVals.length; k++) {
+      cachedLevelVals[k].textContent = pctStr;
+    }
+  } catch(e) {}
+  meterRaf = requestAnimationFrame(meterTick);
+}
+
 function stopMeter() {
-  if (meterInterval) { clearInterval(meterInterval); meterInterval = null; }
+  if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
   if (meterCtx) { try { meterCtx.close(); } catch(e) {} meterCtx = null; }
   meterAnalyser = null;
+  meterData = null;
+  cachedLevelBars = null;
+  cachedLevelVals = null;
 }
 
 /* ====== HEARTBEAT ====== */
@@ -218,11 +276,15 @@ function startHeartbeat() {
   stopHeartbeat();
   lastHeartbeat = Date.now();
   heartbeatInterval = setInterval(function() {
-    if (conn && conn.open) { try { conn.send({ type: 'hb' }); } catch(e) {} }
+    if (conn && conn.open) {
+      try { conn.send({ type: 'hb' }); } catch(e) {}
+    } else {
+      flushPendingMessages();
+    }
   }, HEARTBEAT_INTERVAL);
   heartbeatCheckInterval = setInterval(function() {
     if ((state === STATE.CALL_ACTIVE || state === STATE.RECORDING) && Date.now() - lastHeartbeat > HEARTBEAT_TIMEOUT) {
-      setStatus('⚠ Connection unstable — recording jaari hai', 'warning');
+      setStatus('\u26A0 Connection unstable — recording jaari hai', 'warning');
     }
   }, HEARTBEAT_INTERVAL);
 }
@@ -232,10 +294,191 @@ function stopHeartbeat() {
   if (heartbeatCheckInterval) { clearInterval(heartbeatCheckInterval); heartbeatCheckInterval = null; }
 }
 
+/* ====== NETWORK QUALITY MONITORING ====== */
+function startNetStats() {
+  stopNetStats();
+  lastBytesReceived = 0;
+  lastBytesSent = 0;
+  lastStatsTimestamp = Date.now();
+  updateNetUI('good', 0, 0);
+
+  // Show net quality indicators
+  var nq = $('#netQuality');
+  if (nq) nq.style.display = '';
+  var nq2 = $('#netQuality2');
+  if (nq2) nq2.style.display = '';
+
+  netStatsInterval = setInterval(pollNetStats, 3000);
+}
+
+function stopNetStats() {
+  if (netStatsInterval) { clearInterval(netStatsInterval); netStatsInterval = null; }
+  var nq = $('#netQuality');
+  if (nq) nq.style.display = 'none';
+  var nq2 = $('#netQuality2');
+  if (nq2) nq2.style.display = 'none';
+}
+
+function pollNetStats() {
+  if (!mediaConn || !mediaConn.peerConnection) return;
+  var pc = mediaConn.peerConnection;
+
+  pc.getStats().then(function(stats) {
+    var rtt = -1, jitter = -1, packetsLost = 0, packetsReceived = 0;
+    var bytesRecv = 0, bytesSent = 0;
+
+    stats.forEach(function(report) {
+      if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+        if (typeof report.currentRoundTripTime === 'number') {
+          rtt = report.currentRoundTripTime * 1000; // to ms
+        }
+      }
+      if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+        if (typeof report.jitter === 'number') jitter = report.jitter * 1000;
+        if (typeof report.packetsLost === 'number') packetsLost = report.packetsLost;
+        if (typeof report.packetsReceived === 'number') packetsReceived = report.packetsReceived;
+        if (typeof report.bytesReceived === 'number') bytesRecv = report.bytesReceived;
+      }
+      if (report.type === 'outbound-rtp' && report.kind === 'audio') {
+        if (typeof report.bytesSent === 'number') bytesSent = report.bytesSent;
+      }
+    });
+
+    var totalPackets = packetsReceived + packetsLost;
+    var lossPct = totalPackets > 0 ? (packetsLost / totalPackets) * 100 : 0;
+
+    // Determine quality
+    var quality;
+    if (rtt < 0 && bytesRecv === lastBytesReceived && bytesSent === lastBytesSent) {
+      quality = 'dead';
+    } else if (rtt > NET_OK_RTT || lossPct > NET_OK_LOSS) {
+      quality = 'poor';
+    } else if (rtt > NET_GOOD_RTT || lossPct > NET_GOOD_LOSS) {
+      quality = 'ok';
+    } else {
+      quality = 'good';
+    }
+
+    lastBytesReceived = bytesRecv;
+    lastBytesSent = bytesSent;
+
+    updateNetUI(quality, rtt, lossPct);
+    adaptBitrate(quality);
+    currentNetQuality = quality;
+
+    // If connection seems dead, try ICE restart
+    if (quality === 'dead' && iceRestartAttempts < MAX_ICE_RESTARTS) {
+      tryIceRestart();
+    }
+  }).catch(function() {});
+}
+
+function updateNetUI(quality, rtt, lossPct) {
+  var labels = {
+    good: 'Excellent',
+    ok: 'Fair',
+    poor: 'Poor',
+    dead: 'No Signal'
+  };
+
+  var ids = [
+    ['netQuality', 'netLabel', 'netStats'],
+    ['netQuality2', 'netLabel2', 'netStats2']
+  ];
+
+  for (var i = 0; i < ids.length; i++) {
+    var wrap = $(('#' + ids[i][0]));
+    var label = $(('#' + ids[i][1]));
+    var stats = $(('#' + ids[i][2]));
+    if (wrap) {
+      wrap.className = 'net-quality net-' + quality;
+    }
+    if (label) label.textContent = labels[quality] || quality;
+    if (stats && rtt >= 0) {
+      stats.textContent = Math.round(rtt) + 'ms \u00B7 ' + lossPct.toFixed(1) + '% loss';
+    } else if (stats) {
+      stats.textContent = '';
+    }
+  }
+}
+
+/* ====== ADAPTIVE OPUS BITRATE ====== */
+function adaptBitrate(quality) {
+  if (!mediaConn || !mediaConn.peerConnection) return;
+  var senders = mediaConn.peerConnection.getSenders();
+  if (!senders || senders.length === 0) return;
+
+  var targetBitrate;
+  if (quality === 'good') targetBitrate = OPUS_BITRATE_HIGH;
+  else if (quality === 'ok') targetBitrate = OPUS_BITRATE_MED;
+  else targetBitrate = OPUS_BITRATE_LOW;
+
+  for (var i = 0; i < senders.length; i++) {
+    var sender = senders[i];
+    if (sender.track && sender.track.kind === 'audio') {
+      try {
+        var params = sender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = targetBitrate;
+        sender.setParameters(params).catch(function() {});
+      } catch(e) {}
+    }
+  }
+}
+
+/* ====== ICE RESTART ====== */
+function tryIceRestart() {
+  if (!mediaConn || !mediaConn.peerConnection) return;
+  iceRestartAttempts++;
+  setStatus('\u26A0 Reconnecting... (' + iceRestartAttempts + '/' + MAX_ICE_RESTARTS + ')', 'warning');
+
+  try {
+    var pc = mediaConn.peerConnection;
+    if (pc.restartIce) {
+      pc.restartIce();
+    } else {
+      // Fallback: create new offer with ice restart
+      pc.createOffer({ iceRestart: true }).then(function(offer) {
+        return pc.setLocalDescription(offer);
+      }).catch(function() {});
+    }
+  } catch(e) {}
+}
+
+/* ====== BUFFERED DATA CHANNEL ====== */
+function sendData(msg) {
+  if (conn && conn.open) {
+    try {
+      conn.send(msg);
+      return true;
+    } catch(e) {}
+  }
+  // Buffer for later if not critical
+  if (msg.type !== 'hb') {
+    pendingDataMessages.push(msg);
+  }
+  return false;
+}
+
+function flushPendingMessages() {
+  if (!conn || !conn.open || pendingDataMessages.length === 0) return;
+  var msgs = pendingDataMessages.slice();
+  pendingDataMessages = [];
+  for (var i = 0; i < msgs.length; i++) {
+    try { conn.send(msgs[i]); } catch(e) {
+      // Re-buffer on failure
+      pendingDataMessages = pendingDataMessages.concat(msgs.slice(i));
+      break;
+    }
+  }
+}
+
 /* ====== RECORDING ENGINE ====== */
 var WORKLET_CODE = 'class R extends AudioWorkletProcessor{process(i){const d=i[0];if(d&&d[0]&&d[0].length>0)this.port.postMessage({s:new Float32Array(d[0])});return true}}registerProcessor("rp",R);';
 
-async function startRecording(stream) {
+function startRecording(stream) {
   recordedChunks = [];
   totalSamplesRecorded = 0;
 
@@ -245,39 +488,48 @@ async function startRecording(stream) {
   var source = audioCtx.createMediaStreamSource(stream);
   var useWorklet = false;
 
+  function afterWorkletAttempt() {
+    if (!useWorklet) {
+      recorderFallback = audioCtx.createScriptProcessor(4096, 1, 1);
+      recorderFallback.onaudioprocess = function(e) {
+        if (!isRecording) return;
+        var input = e.inputBuffer.getChannelData(0);
+        var copy = new Float32Array(input.length);
+        copy.set(input);
+        recordedChunks.push(copy);
+        totalSamplesRecorded += copy.length;
+      };
+      source.connect(recorderFallback);
+      recorderFallback.connect(audioCtx.destination);
+    }
+
+    isRecording = true;
+    recordingStartTime = Date.now();
+    startTimer();
+  }
+
   try {
     var blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
     var url = URL.createObjectURL(blob);
-    await audioCtx.audioWorklet.addModule(url);
-    URL.revokeObjectURL(url);
-    workletNode = new AudioWorkletNode(audioCtx, 'rp');
-    workletNode.port.onmessage = function(e) {
-      if (!isRecording) return;
-      recordedChunks.push(e.data.s);
-      totalSamplesRecorded += e.data.s.length;
-    };
-    source.connect(workletNode);
-    workletNode.connect(audioCtx.destination);
-    useWorklet = true;
-  } catch(e) {}
-
-  if (!useWorklet) {
-    recorderFallback = audioCtx.createScriptProcessor(4096, 1, 1);
-    recorderFallback.onaudioprocess = function(e) {
-      if (!isRecording) return;
-      var input = e.inputBuffer.getChannelData(0);
-      var copy = new Float32Array(input.length);
-      copy.set(input);
-      recordedChunks.push(copy);
-      totalSamplesRecorded += copy.length;
-    };
-    source.connect(recorderFallback);
-    recorderFallback.connect(audioCtx.destination);
+    audioCtx.audioWorklet.addModule(url).then(function() {
+      URL.revokeObjectURL(url);
+      workletNode = new AudioWorkletNode(audioCtx, 'rp');
+      workletNode.port.onmessage = function(e) {
+        if (!isRecording) return;
+        recordedChunks.push(e.data.s);
+        totalSamplesRecorded += e.data.s.length;
+      };
+      source.connect(workletNode);
+      workletNode.connect(audioCtx.destination);
+      useWorklet = true;
+      afterWorkletAttempt();
+    }).catch(function() {
+      URL.revokeObjectURL(url);
+      afterWorkletAttempt();
+    });
+  } catch(e) {
+    afterWorkletAttempt();
   }
-
-  isRecording = true;
-  recordingStartTime = Date.now();
-  startTimer();
 }
 
 function stopRecording() {
@@ -557,8 +809,9 @@ function handleDataMessage(data) {
 function setupConn(c) {
   conn = c;
   conn.on('open', function() {
-    conn.send({ type: 'ready', role: myRole });
+    sendData({ type: 'ready', role: myRole });
     startHeartbeat();
+    flushPendingMessages();
   });
   conn.on('data', handleDataMessage);
   conn.on('close', function() {
@@ -570,6 +823,30 @@ function setupConn(c) {
 
 function setupMediaConn(call) {
   mediaConn = call;
+
+  // Monitor ICE connection state for resilience
+  if (call.peerConnection) {
+    call.peerConnection.addEventListener('iceconnectionstatechange', function() {
+      var iceState = call.peerConnection.iceConnectionState;
+      if (iceState === 'disconnected') {
+        setStatus('\u26A0 Connection unstable — recovery ho rahi hai...', 'warning');
+      } else if (iceState === 'failed') {
+        if (iceRestartAttempts < MAX_ICE_RESTARTS) {
+          tryIceRestart();
+        } else {
+          setStatus('\u26A0 Connection lost — tumhara recording safe hai', 'warning');
+        }
+      } else if (iceState === 'connected' || iceState === 'completed') {
+        iceRestartAttempts = 0;
+        if (isRecording) {
+          setStatus('\uD83D\uDD34 Recording...', 'recording');
+        } else if (state === STATE.CALL_ACTIVE) {
+          setStatus('Connected \u2014 baat karo!', 'success');
+        }
+      }
+    });
+  }
+
   call.on('stream', function(remote) {
     remoteStream = remote;
     var audio = $('#remoteAudio');
@@ -585,7 +862,7 @@ function setupMediaConn(call) {
 }
 
 /* ====== MAIN FLOWS ====== */
-async function handleCreateRoom() {
+function handleCreateRoom() {
   if (state !== STATE.IDLE) return;
   var btn = $('#createBtn');
   btn.disabled = true;
@@ -593,33 +870,38 @@ async function handleCreateRoom() {
   setState(STATE.CONNECTING);
   setStatus('Room bana raha hai...', 'info');
 
-  try {
-    localStream = await getMic();
+  getMic().then(function(stream) {
+    localStream = stream;
     startMeter(localStream);
 
     var connected = false;
-    for (var attempt = 0; attempt < 3 && !connected; attempt++) {
+    var attempt = 0;
+
+    function tryCreate() {
+      if (attempt >= 3) throw new Error('Room create nahi ho paya \u2014 retry karo');
       roomCode = generateRoomCode();
-      try {
-        await initPeer(getRoomPeerId(roomCode));
+      return initPeer(getRoomPeerId(roomCode)).then(function() {
         connected = true;
-      } catch(e) {
-        if (e.message === 'ROOM_TAKEN') continue;
+      }).catch(function(e) {
+        if (e.message === 'ROOM_TAKEN') {
+          attempt++;
+          return tryCreate();
+        }
         throw e;
-      }
+      });
     }
-    if (!connected) throw new Error('Room create nahi ho paya \u2014 retry karo');
 
-    myRole = 'host';
-    setState(STATE.WAITING);
-    showScreen('waitingScreen');
-    $('#roomCodeDisplay').textContent = roomCode;
-    setStatus('Mic ready \u2014 speaker 2 ka wait', 'info');
+    return tryCreate().then(function() {
+      myRole = 'host';
+      setState(STATE.WAITING);
+      showScreen('waitingScreen');
+      $('#roomCodeDisplay').textContent = roomCode;
+      setStatus('Mic ready \u2014 speaker 2 ka wait', 'info');
 
-    peer.on('connection', function(c) { setupConn(c); });
-    peer.on('call', function(call) { call.answer(localStream); setupMediaConn(call); });
-
-  } catch(e) {
+      peer.on('connection', function(c) { setupConn(c); });
+      peer.on('call', function(call) { call.answer(localStream); setupMediaConn(call); });
+    });
+  }).catch(function(e) {
     setStatus(e.message, 'error');
     setState(STATE.IDLE);
     btn.disabled = false;
@@ -627,10 +909,10 @@ async function handleCreateRoom() {
     stopMeter();
     if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
     destroyPeer();
-  }
+  });
 }
 
-async function handleJoinRoom() {
+function handleJoinRoom() {
   var code = ($('#joinCode').value || '').trim().toUpperCase();
   if (!code || code.length < 4) { setStatus('Room code daalo', 'error'); return; }
   if (state !== STATE.IDLE) return;
@@ -641,43 +923,43 @@ async function handleJoinRoom() {
   setState(STATE.CONNECTING);
   setStatus('Connecting...', 'info');
 
-  try {
-    localStream = await getMic();
+  getMic().then(function(stream) {
+    localStream = stream;
     startMeter(localStream);
 
     roomCode = code;
     myRole = 'guest';
     var myId = 'vc2-g-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
-    await initPeer(myId);
+    return initPeer(myId).then(function() {
+      var c = peer.connect(getRoomPeerId(roomCode), { reliable: true });
+      setupConn(c);
 
-    var c = peer.connect(getRoomPeerId(roomCode), { reliable: true });
-    setupConn(c);
+      c.on('open', function() {
+        showScreen('waitingScreen');
+        $('#roomCodeDisplay').textContent = roomCode;
+        setStatus('Connected \u2014 calling...', 'info');
+        setTimeout(function() {
+          try {
+            var call = peer.call(getRoomPeerId(roomCode), localStream);
+            setupMediaConn(call);
+          } catch(e) { setStatus('Call fail: ' + e.message, 'error'); }
+        }, 500);
+      });
 
-    c.on('open', function() {
-      showScreen('waitingScreen');
-      $('#roomCodeDisplay').textContent = roomCode;
-      setStatus('Connected \u2014 calling...', 'info');
+      // Longer timeout for slow networks (20s instead of 15s)
       setTimeout(function() {
-        try {
-          var call = peer.call(getRoomPeerId(roomCode), localStream);
-          setupMediaConn(call);
-        } catch(e) { setStatus('Call fail: ' + e.message, 'error'); }
-      }, 500);
+        if (state === STATE.CONNECTING) {
+          setStatus('Room nahi mila \u2014 code check karo', 'error');
+          setState(STATE.IDLE);
+          btn.disabled = false;
+          btn.innerHTML = '\uD83D\uDD17 Join';
+          stopMeter();
+          if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
+          destroyPeer();
+        }
+      }, 20000);
     });
-
-    setTimeout(function() {
-      if (state === STATE.CONNECTING) {
-        setStatus('Room nahi mila \u2014 code check karo', 'error');
-        setState(STATE.IDLE);
-        btn.disabled = false;
-        btn.innerHTML = '\uD83D\uDD17 Join';
-        stopMeter();
-        if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
-        destroyPeer();
-      }
-    }, 15000);
-
-  } catch(e) {
+  }).catch(function(e) {
     setStatus(e.message === 'ROOM_NOT_FOUND' ? 'Room nahi mila \u2014 code check karo' : e.message, 'error');
     setState(STATE.IDLE);
     btn.disabled = false;
@@ -685,7 +967,7 @@ async function handleJoinRoom() {
     stopMeter();
     if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
     destroyPeer();
-  }
+  });
 }
 
 function onCallConnected() {
@@ -703,11 +985,14 @@ function onCallConnected() {
     $('#recBtn').style.display = 'none';
     $('#guestWaitMsg').style.display = '';
   }
+
+  // Start network quality monitoring
+  startNetStats();
 }
 
 function handleStartRecording() {
   if (isRecording || state !== STATE.CALL_ACTIVE) return;
-  if (conn && conn.open) { try { conn.send({ type: 'startRecording' }); } catch(e) {} }
+  sendData({ type: 'startRecording' });
   startRecordingLocal();
 }
 
@@ -726,33 +1011,38 @@ function startRecordingLocal() {
 function handleStopRecording() {
   if (!isRecording) return;
   stopRecording();
-  if (conn && conn.open) { try { conn.send({ type: 'stopRecording' }); } catch(e) {} }
+  sendData({ type: 'stopRecording' });
   processRecording();
 }
 
-async function processRecording() {
+function processRecording() {
   setState(STATE.PROCESSING);
   setStatus('Processing...', 'info');
   showScreen('processingScreen');
-  await new Promise(function(r) { setTimeout(r, 50); });
+  stopNetStats();
 
-  try {
-    var samples = getRecordedSamples();
-    recordedSamplesCache = samples;
-    recordedChunks = [];
+  setTimeout(function() {
+    try {
+      var samples = getRecordedSamples();
+      recordedSamplesCache = samples;
+      recordedChunks = [];
 
-    var analysis = analyzeRecording(samples, SAMPLE_RATE);
+      var analysis = analyzeRecording(samples, SAMPLE_RATE);
 
-    var progEl = $('#encodeProgress');
-    wavBlob = await encodeWAV24Async(samples, SAMPLE_RATE, function(p) {
-      if (progEl) progEl.textContent = 'Encoding: ' + Math.round(p * 100) + '%';
-    });
-
-    setState(STATE.QUALITY_CHECK);
-    showQualityCheck(analysis, samples);
-  } catch(e) {
-    setStatus('Processing error: ' + e.message, 'error');
-  }
+      var progEl = $('#encodeProgress');
+      encodeWAV24Async(samples, SAMPLE_RATE, function(p) {
+        if (progEl) progEl.textContent = 'Encoding: ' + Math.round(p * 100) + '%';
+      }).then(function(blob) {
+        wavBlob = blob;
+        setState(STATE.QUALITY_CHECK);
+        showQualityCheck(analysis, samples);
+      }).catch(function(e) {
+        setStatus('Encoding error: ' + e.message, 'error');
+      });
+    } catch(e) {
+      setStatus('Processing error: ' + e.message, 'error');
+    }
+  }, 50);
 }
 
 function showQualityCheck(analysis, samples) {
@@ -822,6 +1112,7 @@ function handleReRecord() {
     setState(STATE.CALL_ACTIVE);
     showScreen('callScreen');
     setStatus('Ready \u2014 phir se record karo', 'info');
+    startNetStats();
   } else {
     fullCleanup();
     setState(STATE.IDLE);
@@ -847,6 +1138,7 @@ function fullCleanup() {
   stopMeter();
   stopPlayback();
   stopHeartbeat();
+  stopNetStats();
   if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
   remoteStream = null;
   destroyPeer();
@@ -879,14 +1171,14 @@ function shareRoom() {
 }
 
 /* ====== GLOBAL SAFETY ====== */
-window.addEventListener('error', function(e) { e.preventDefault(); });
-window.addEventListener('unhandledrejection', function(e) { e.preventDefault(); });
+window.addEventListener('error', function(e) { e.preventDefault(); }, { passive: false });
+window.addEventListener('unhandledrejection', function(e) { e.preventDefault(); }, { passive: false });
 
 document.addEventListener('visibilitychange', function() {
   if (document.hidden && isRecording) {
     // Recording continues in background — no action needed
   }
-});
+}, { passive: true });
 
 window.addEventListener('beforeunload', function(e) {
   if (isRecording || wavBlob) {
@@ -894,6 +1186,21 @@ window.addEventListener('beforeunload', function(e) {
     e.returnValue = 'Recording jaari hai \u2014 sach mein close karna hai?';
   }
 });
+
+/* ====== ONLINE/OFFLINE HANDLING ====== */
+window.addEventListener('online', function() {
+  if (state !== STATE.IDLE && state !== STATE.QUALITY_CHECK && state !== STATE.PROCESSING) {
+    setStatus('\u2713 Internet wapas aaya', 'success');
+  }
+}, { passive: true });
+
+window.addEventListener('offline', function() {
+  if (isRecording) {
+    setStatus('\u26A0 Offline — recording jaari hai, reconnect hoga jab net aaye', 'warning');
+  } else if (state !== STATE.IDLE) {
+    setStatus('\u26A0 Internet gaya — wapas aane pe reconnect hoga', 'warning');
+  }
+}, { passive: true });
 
 /* ====== INIT ====== */
 function init() {
@@ -908,8 +1215,8 @@ function init() {
 
   $('#createBtn').onclick = handleCreateRoom;
   $('#joinBtn').onclick = handleJoinRoom;
-  $('#joinCode').onkeydown = function(e) { if (e.key === 'Enter') handleJoinRoom(); };
-  $('#joinCode').oninput = function(e) { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); };
+  $('#joinCode').addEventListener('keydown', function(e) { if (e.key === 'Enter') handleJoinRoom(); }, { passive: false });
+  $('#joinCode').addEventListener('input', function(e) { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); }, { passive: false });
   $('#recBtn').onclick = handleStartRecording;
   $('#stopBtn').onclick = handleStopRecording;
   $('#copyCodeBtn').onclick = copyRoomCode;
