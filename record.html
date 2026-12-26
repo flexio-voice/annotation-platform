@@ -296,92 +296,32 @@
       align-items: center;
     }
 
-    /* ====== BRAND PANEL (desktop only) ====== */
-    .brand-panel { display: none; }
-    .brand-wordmark {
-      font-size: 54px;
-      font-weight: 800;
-      letter-spacing: -1.5px;
-      line-height: 1.05;
-      margin-bottom: 14px;
+    /* ====== FLEXIO BACKGROUND MARK ====== */
+    .bg-brand {
+      position: fixed;
+      left: 0; right: 0;
+      top: 50%;
+      transform: translateY(-50%);
+      z-index: 0;
+      pointer-events: none;
+      user-select: none;
+      display: flex;
+      justify-content: center;
+      overflow: hidden;
     }
-    .brand-wordmark .bw-accent {
-      background: linear-gradient(135deg, #818cf8, var(--cyan));
+    .bg-brand-word {
+      font-size: clamp(80px, 23vw, 380px);
+      font-weight: 800;
+      line-height: 0.82;
+      letter-spacing: clamp(5px, 1.5vw, 26px);
+      text-indent: clamp(5px, 1.5vw, 26px);
+      white-space: nowrap;
+      background: linear-gradient(110deg, #6366f1 0%, #818cf8 28%, #22d3ee 62%, #6366f1 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       background-clip: text;
+      opacity: 0.26;
     }
-    .brand-tagline {
-      font-size: 17px;
-      color: var(--text2);
-      line-height: 1.6;
-      margin-bottom: 28px;
-      max-width: 380px;
-    }
-    .eq-bars {
-      display: flex;
-      align-items: flex-end;
-      gap: 5px;
-      height: 72px;
-      margin-bottom: 30px;
-    }
-    .eq-bars span {
-      width: 6px;
-      border-radius: 3px;
-      background: linear-gradient(180deg, var(--cyan), var(--accent));
-      animation: eqBounce 1.4s ease-in-out infinite;
-      opacity: 0.75;
-      box-shadow: 0 0 12px rgba(99,102,241,0.4);
-    }
-    @keyframes eqBounce {
-      0%, 100% { height: 10px; }
-      50% { height: 62px; }
-    }
-    .eq-bars span:nth-child(1) { animation-delay: 0s; }
-    .eq-bars span:nth-child(2) { animation-delay: .12s; }
-    .eq-bars span:nth-child(3) { animation-delay: .24s; }
-    .eq-bars span:nth-child(4) { animation-delay: .36s; }
-    .eq-bars span:nth-child(5) { animation-delay: .18s; }
-    .eq-bars span:nth-child(6) { animation-delay: .42s; }
-    .eq-bars span:nth-child(7) { animation-delay: .06s; }
-    .eq-bars span:nth-child(8) { animation-delay: .30s; }
-    .eq-bars span:nth-child(9) { animation-delay: .48s; }
-    .eq-bars span:nth-child(10) { animation-delay: .15s; }
-    .eq-bars span:nth-child(11) { animation-delay: .36s; }
-    .eq-bars span:nth-child(12) { animation-delay: .22s; }
-    .brand-specs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 28px;
-    }
-    .brand-points { display: flex; flex-direction: column; gap: 12px; }
-    .brand-point {
-      display: flex;
-      align-items: flex-start;
-      gap: 10px;
-      font-size: 14px;
-      color: var(--text2);
-      line-height: 1.5;
-    }
-    .brand-point .bp-dot {
-      width: 20px; height: 20px;
-      flex-shrink: 0;
-      border-radius: 50%;
-      background: rgba(99,102,241,0.12);
-      border: 1px solid rgba(99,102,241,0.25);
-      display: flex; align-items: center; justify-content: center;
-      font-size: 11px;
-      color: #a5b4fc;
-      margin-top: 1px;
-    }
-    .brand-foot {
-      margin-top: 32px;
-      font-size: 12px;
-      color: #64748b;
-      letter-spacing: 0.4px;
-    }
-
     /* ====== SCREENS ====== */
     .screen {
       width: 100%; max-width: 440px;
@@ -432,8 +372,8 @@
 
     /* ====== CARDS ====== */
     .card {
-      background: rgba(17, 24, 39, 0.6);
-      backdrop-filter: blur(12px);
+      background: rgba(17, 24, 39, 0.52);
+      backdrop-filter: blur(14px);
       -webkit-backdrop-filter: blur(12px);
       border: 1px solid rgba(99, 102, 241, 0.08);
       border-radius: var(--radius);
@@ -897,6 +837,15 @@
       .call-avatar { width: 80px; height: 80px; font-size: 32px; }
     }
 
+    /* On phones the content column fills the width, so a centred mark would
+       sit entirely behind the cards. Move it into the open band under the
+       header instead. */
+    @media (max-width: 760px) {
+      /* px floor so the header/status bar never clips the mark on short screens */
+      .bg-brand { top: clamp(94px, 11%, 150px); transform: none; }
+      .bg-brand-word { opacity: 0.30; font-size: clamp(62px, 24vw, 130px); }
+    }
+
     /* ====== NARROW PHONES — keep everything on screen and tappable ====== */
     @media (max-width: 460px) {
       .header { padding: 10px 12px; gap: 8px; }
@@ -918,36 +867,14 @@
       .screen { max-width: 480px; }
     }
 
-    /* ====== DESKTOP TWO-COLUMN ====== */
     @media (min-width: 1000px) {
-      .main {
-        flex-direction: row;
-        align-items: flex-start;
-        justify-content: center;
-        gap: 72px;
-        padding: 56px 40px;
-      }
-      .brand-panel {
-        display: block;
-        width: 420px;
-        flex-shrink: 0;
-        padding-top: 24px;
-        animation: screenFadeIn 0.5s ease-out;
-      }
-      .screen { max-width: 460px; margin: 0; }
-      /* hero already shown in brand panel — trim duplication */
-      .screen .hero, .screen .setup-hero { padding-top: 0; }
-      .screen .specs-badges { display: none; }
-    }
-
-    @media (min-width: 1400px) {
-      .main { gap: 110px; }
-      .brand-panel { width: 460px; }
+      .main { padding: 40px; }
+      .screen { max-width: 480px; }
     }
 
     /* ====== REDUCED MOTION ====== */
     @media (prefers-reduced-motion: reduce) {
-      .eq-bars span, .hero-icon, .setup-hero-icon, .call-avatar { animation: none; }
+      .hero-icon, .setup-hero-icon, .call-avatar { animation: none; }
       .screen { animation: none; }
     }
   </style>
@@ -955,6 +882,11 @@
 <body>
   <!-- AI Waveform Background -->
   <canvas id="bgWaveform" style="position:fixed;inset:0;z-index:0;pointer-events:none;opacity:1;"></canvas>
+
+  <!-- FLEXIO background mark -->
+  <div class="bg-brand" aria-hidden="true">
+    <div class="bg-brand-word">FLEXIO</div>
+  </div>
 
   <!-- HEADER -->
   <div class="header">
@@ -981,32 +913,6 @@
   <div class="main">
 
     <!-- ===== BRAND PANEL (desktop only) ===== -->
-    <aside class="brand-panel">
-      <div class="brand-wordmark">Conversational<br><span class="bw-accent">Voice Capture</span></div>
-      <p class="brand-tagline">Do speakers, ek call — har aawaz apni alag WAV file mein. Zero cross-channel bleed, broadcast-grade quality.</p>
-
-      <div class="eq-bars" aria-hidden="true">
-        <span></span><span></span><span></span><span></span><span></span><span></span>
-        <span></span><span></span><span></span><span></span><span></span><span></span>
-      </div>
-
-      <div class="brand-specs">
-        <span class="badge">48 kHz</span>
-        <span class="badge">24-bit</span>
-        <span class="badge">WAV</span>
-        <span class="badge">Mono</span>
-        <span class="badge">Native</span>
-      </div>
-
-      <div class="brand-points">
-        <div class="brand-point"><span class="bp-dot">✓</span><span>Browser se hi record — koi app install nahi</span></div>
-        <div class="brand-point"><span class="bp-dot">✓</span><span>Har speaker ka mic locally capture — bleed zero</span></div>
-        <div class="brand-point"><span class="bp-dot">✓</span><span>Upload se pehle quality check aur waveform preview</span></div>
-        <div class="brand-point"><span class="bp-dot">✓</span><span>Slow network pe bhi recording full quality rehti hai</span></div>
-      </div>
-
-      <div class="brand-foot">FLEXIO · 22 Indian Languages · Annotation Pipeline</div>
-    </aside>
 
     <!-- ===== SETUP SCREEN ===== -->
     <div id="setupScreen" class="screen setup-screen" style="display:none;">
