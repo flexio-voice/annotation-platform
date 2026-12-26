@@ -590,7 +590,7 @@
         <div class="card-title">🔗 Join Session</div>
         <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Room code daalo jo tumhe mila hai</p>
         <div class="input-group">
-          <input id="joinCode" class="code-input" type="tel" maxlength="4" placeholder="0000" inputmode="numeric" pattern="[0-9]*">
+          <input id="joinCode" class="code-input" type="text" maxlength="6" placeholder="ABC123" inputmode="text" autocapitalize="characters" style="letter-spacing:6px;font-size:20px;">
           <button id="joinBtn" class="btn btn-primary btn-sm" style="min-width:100px;">🔗 Join</button>
         </div>
       </div>
@@ -609,7 +609,7 @@
         <h4>Kaise kaam karta hai?</h4>
         <div class="step">
           <div class="step-num">1</div>
-          <div class="step-text">Speaker 1: Room create karo → 4-digit code milega</div>
+          <div class="step-text">Speaker 1: Room create karo → 6-char code milega</div>
         </div>
         <div class="step">
           <div class="step-num">2</div>
@@ -729,7 +729,7 @@
       <div class="processing-box">
         <div class="spinner"></div>
         <p>Audio process ho raha hai...</p>
-        <p style="color:var(--text2); font-size:13px; margin-top:8px;">24-bit WAV encode ho raha hai</p>
+        <p id="encodeProgress" style="color:var(--text2); font-size:13px; margin-top:8px;">24-bit WAV encode ho raha hai</p>
       </div>
     </div>
 
