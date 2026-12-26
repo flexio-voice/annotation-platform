@@ -1,13 +1,18 @@
-const CACHE_NAME = 'voicecapture-v1';
+/* VoiceCapture Service Worker — v2
+   Network-first so a deploy is picked up immediately,
+   cache fallback so the app still opens offline. */
+
+const CACHE_NAME = 'voicecapture-v2';
 const ASSETS = [
   'record.html',
   'record.js',
+  'peerjs.min.js',
   'manifest.json'
 ];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(
-    caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS))
+    caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)).catch(() => {})
   );
   self.skipWaiting();
 });
@@ -22,14 +27,24 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
-  // Network-first for PeerJS CDN, cache-first for local assets
-  if (e.request.url.includes('unpkg.com') || e.request.url.includes('peerjs')) {
-    e.respondWith(
-      fetch(e.request).catch(() => caches.match(e.request))
-    );
-  } else {
-    e.respondWith(
-      caches.match(e.request).then(r => r || fetch(e.request))
-    );
-  }
+  const req = e.request;
+
+  // Only handle same-origin GETs; everything else goes straight to the network.
+  if (req.method !== 'GET') return;
+  let url;
+  try { url = new URL(req.url); } catch (err) { return; }
+  if (url.origin !== self.location.origin) return;
+
+  // Network-first: always try for the freshest code, fall back to cache offline.
+  e.respondWith(
+    fetch(req)
+      .then((res) => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then(c => c.put(req, copy)).catch(() => {});
+        }
+        return res;
+      })
+      .catch(() => caches.match(req).then(r => r || caches.match('record.html')))
+  );
 });
