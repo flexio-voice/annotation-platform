@@ -1186,12 +1186,34 @@ document.onkeydown=e=>{
 onresize=()=>{if($('#pg-annotate').style.display!=='none')drawWave()};
 
 /* ====== EXPORT DATA ====== */
+let _exportLangsBuilt=false;
 function initExport(){
-  const sel=$('#exportLang');
-  if(sel.options.length<=1){
-    sel.innerHTML='<option value="">All Languages</option>';
-    Object.keys(LANGS).forEach(l=>sel.append(el('option',{value:l,textContent:l})));
+  if(_exportLangsBuilt)return;_exportLangsBuilt=true;
+  const list=$('#exportLangList'), allCb=$('#exportLangAll'), btn=$('#exportLangBtn'), drop=$('#exportLangDrop'), lbl=$('#exportLangLabel');
+  // Build checkboxes
+  Object.keys(LANGS).forEach(l=>{
+    const lab=document.createElement('label');
+    lab.style.cssText='display:flex;align-items:center;padding:5px 12px;cursor:pointer;font-size:14px';
+    const cb=document.createElement('input');cb.type='checkbox';cb.value=l;cb.className='lang-cb';cb.style.marginRight='8px';
+    lab.append(cb,l);list.append(lab);
+    cb.onchange=()=>{updateLangLabel();if(!cb.checked)allCb.checked=false;
+      if($$('.lang-cb').every(c=>c.checked))allCb.checked=true};
+  });
+  allCb.onchange=()=>{$$('.lang-cb').forEach(c=>c.checked=allCb.checked);updateLangLabel()};
+  btn.onclick=()=>{drop.style.display=drop.style.display==='none'?'block':'none'};
+  document.addEventListener('click',e=>{if(!btn.contains(e.target)&&!drop.contains(e.target))drop.style.display='none'});
+  function updateLangLabel(){
+    const sel=$$('.lang-cb').filter(c=>c.checked).map(c=>c.value);
+    if(sel.length===0||allCb.checked)lbl.textContent='All Languages';
+    else if(sel.length<=3)lbl.textContent=sel.join(', ');
+    else lbl.textContent=sel.length+' languages selected';
   }
+}
+function getSelectedExportLangs(){
+  const all=$('#exportLangAll');
+  if(all&&all.checked)return '';
+  const sel=$$('.lang-cb').filter(c=>c.checked).map(c=>c.value);
+  return sel.length===0?'':sel.join(',');
 }
 
 $('#exportExcelBtn').onclick=async()=>{
@@ -1199,7 +1221,7 @@ $('#exportExcelBtn').onclick=async()=>{
   if(!code){$('#exportMsg').textContent='Enter admin code';$('#exportMsg').className='bad';return}
   $('#exportExcelBtn').disabled=true;$('#exportMsg').textContent='Loading data...';$('#exportMsg').className='';
   try{
-    const r=await api({action:'exportData',admin:code,language:$('#exportLang').value,statusFilter:$('#exportStatus').value});
+    const r=await api({action:'exportData',admin:code,language:getSelectedExportLangs(),statusFilter:$('#exportStatus').value});
     if(!r.rows||!r.rows.length){$('#exportMsg').textContent='No data found for the selected filters.';$('#exportMsg').className='warn';$('#exportExcelBtn').disabled=false;return}
 
     const wb=XLSX.utils.book_new();
@@ -1338,7 +1360,8 @@ $('#exportExcelBtn').onclick=async()=>{
     });
 
     // Download
-    const lang=$('#exportLang').value||'all';
+    const langVal=getSelectedExportLangs();
+    const lang=langVal?langVal.replace(/,/g,'_'):'all';
     const status=$('#exportStatus').value||'all';
     XLSX.writeFile(wb,`annotation_export_${lang}_${status}_${new Date().toISOString().slice(0,10)}.xlsx`);
     $('#exportMsg').textContent=`✓ Downloaded! ${r.totalConversations} conversations, ${r.totalRows} rows — ${Object.keys(byLang).length} language sheets created.`;
