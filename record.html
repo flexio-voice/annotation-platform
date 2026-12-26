@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>VoiceCapture — Record</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <style>
+    /* ====== RESET & BASE ====== */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --bg: #0f172a;
+      --bg2: #1e293b;
+      --bg3: #334155;
+      --text: #f1f5f9;
+      --text2: #94a3b8;
+      --accent: #3b82f6;
+      --accent2: #2563eb;
+      --green: #22c55e;
+      --red: #ef4444;
+      --yellow: #f59e0b;
+      --radius: 16px;
+      --radius-sm: 10px;
+      --shadow: 0 4px 24px rgba(0,0,0,0.3);
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    html, body {
+      height: 100%; width: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+      touch-action: manipulation;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      padding-top: var(--safe-top);
+      padding-bottom: var(--safe-bottom);
+    }
+
+    /* ====== HEADER ====== */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      background: var(--bg2);
+      border-bottom: 1px solid var(--bg3);
+      flex-shrink: 0;
+    }
+    .header h1 {
+      font-size: 18px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .header h1 span {
+      color: var(--accent);
+    }
+    .header .back-link {
+      color: var(--text2);
+      text-decoration: none;
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* ====== STATUS BAR ====== */
+    .status {
+      text-align: center;
+      padding: 8px 16px;
+      font-size: 13px;
+      color: var(--text2);
+      background: var(--bg);
+      transition: all 0.3s;
+    }
+    .status-success { color: var(--green); }
+    .status-error { color: var(--red); }
+    .status-warning { color: var(--yellow); }
+    .status-recording { color: var(--red); animation: pulse 1.5s infinite; }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
+
+    /* ====== MAIN ====== */
+    .main {
+      flex: 1;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    /* ====== SCREENS ====== */
+    .screen { width: 100%; max-width: 440px; }
+
+    /* ====== HOME SCREEN ====== */
+    .hero {
+      text-align: center;
+      padding: 32px 0 24px;
+    }
+    .hero-icon {
+      width: 80px; height: 80px;
+      background: linear-gradient(135deg, var(--accent), #8b5cf6);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 16px;
+      font-size: 36px;
+      box-shadow: 0 0 40px rgba(59, 130, 246, 0.3);
+    }
+    .hero h2 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+    .hero p { color: var(--text2); font-size: 14px; }
+
+    .specs-badges {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 16px 0;
+    }
+    .badge {
+      background: var(--bg2);
+      border: 1px solid var(--bg3);
+      border-radius: 20px;
+      padding: 4px 12px;
+      font-size: 12px;
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    /* ====== CARDS ====== */
+    .card {
+      background: var(--bg2);
+      border: 1px solid var(--bg3);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin-bottom: 16px;
+      box-shadow: var(--shadow);
+    }
+    .card-title {
+      font-size: 15px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* ====== BUTTONS ====== */
+    .btn {
+      width: 100%;
+      padding: 14px 20px;
+      border: none;
+      border-radius: var(--radius-sm);
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      touch-action: manipulation;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn:disabled { opacity: 0.5; cursor: default; transform: none; }
+
+    .btn-primary {
+      background: var(--accent);
+      color: white;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent2); }
+
+    .btn-danger {
+      background: var(--red);
+      color: white;
+    }
+    .btn-danger:hover:not(:disabled) { background: #dc2626; }
+
+    .btn-outline {
+      background: transparent;
+      color: var(--text);
+      border: 1px solid var(--bg3);
+    }
+    .btn-outline:hover:not(:disabled) { background: var(--bg3); }
+
+    .btn-sm {
+      width: auto;
+      padding: 8px 16px;
+      font-size: 14px;
+    }
+
+    /* ====== INPUT ====== */
+    .input-group {
+      display: flex;
+      gap: 8px;
+    }
+    .code-input {
+      flex: 1;
+      padding: 14px 16px;
+      background: var(--bg);
+      border: 2px solid var(--bg3);
+      border-radius: var(--radius-sm);
+      color: var(--text);
+      font-size: 24px;
+      font-weight: 700;
+      text-align: center;
+      letter-spacing: 8px;
+      transition: border-color 0.2s;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+    }
+    .code-input::placeholder {
+      font-size: 16px;
+      letter-spacing: 2px;
+      font-weight: 400;
+      color: var(--text2);
+    }
+    .code-input:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    /* ====== DIVIDER ====== */
+    .divider {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin: 16px 0;
+      color: var(--text2);
+      font-size: 13px;
+    }
+    .divider::before, .divider::after {
+      content: '';
+      flex: 1;
+      border-top: 1px solid var(--bg3);
+    }
+
+    /* ====== WAITING SCREEN ====== */
+    .room-code-box {
+      text-align: center;
+      padding: 24px;
+    }
+    .room-code-label {
+      font-size: 13px;
+      color: var(--text2);
+      margin-bottom: 8px;
+    }
+    .room-code-value {
+      font-size: 48px;
+      font-weight: 800;
+      letter-spacing: 12px;
+      color: var(--accent);
+      font-family: 'SF Mono', 'Fira Code', monospace;
+    }
+    .room-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 16px;
+      justify-content: center;
+    }
+    .waiting-pulse {
+      text-align: center;
+      padding: 20px 0;
+      color: var(--text2);
+      font-size: 14px;
+    }
+    .waiting-dots::after {
+      content: '';
+      animation: dots 1.5s infinite;
+    }
+    @keyframes dots {
+      0% { content: ''; }
+      25% { content: '.'; }
+      50% { content: '..'; }
+      75% { content: '...'; }
+    }
+
+    /* ====== CALL SCREEN ====== */
+    .call-status {
+      text-align: center;
+      padding: 32px 0;
+    }
+    .call-avatar {
+      width: 100px; height: 100px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--green), #059669);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 16px;
+      font-size: 40px;
+      box-shadow: 0 0 40px rgba(34, 197, 94, 0.3);
+    }
+    .call-status h3 {
+      font-size: 20px;
+      margin-bottom: 4px;
+    }
+    .call-status p {
+      color: var(--text2);
+      font-size: 14px;
+    }
+
+    .level-meter {
+      margin: 20px 0;
+    }
+    .level-label {
+      font-size: 12px;
+      color: var(--text2);
+      margin-bottom: 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    .level-track {
+      height: 6px;
+      background: var(--bg);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .level-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--green);
+      border-radius: 3px;
+      transition: width 0.05s;
+    }
+
+    .call-buttons {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 20px;
+    }
+
+    .guest-wait-msg {
+      display: none;
+      text-align: center;
+      padding: 16px;
+      background: var(--bg);
+      border-radius: var(--radius-sm);
+      color: var(--text2);
+      font-size: 14px;
+      margin-top: 16px;
+    }
+
+    /* ====== RECORDING SCREEN ====== */
+    .rec-header {
+      text-align: center;
+      padding: 24px 0;
+    }
+    .rec-indicator {
+      width: 20px; height: 20px;
+      background: var(--red);
+      border-radius: 50%;
+      display: inline-block;
+      animation: recPulse 1s infinite;
+      margin-bottom: 12px;
+    }
+    @keyframes recPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.6); }
+      50% { box-shadow: 0 0 0 12px rgba(239, 68, 68, 0); }
+    }
+    .rec-timer {
+      font-size: 48px;
+      font-weight: 800;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      letter-spacing: 2px;
+    }
+    .duration-bar-track {
+      height: 6px;
+      background: var(--bg);
+      border-radius: 3px;
+      overflow: hidden;
+      margin: 16px 0 8px;
+    }
+    .duration-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 3px;
+      transition: width 0.3s;
+    }
+    .duration-text {
+      font-size: 13px;
+      color: var(--text2);
+      text-align: center;
+    }
+
+    /* ====== PROCESSING ====== */
+    .processing-box {
+      text-align: center;
+      padding: 60px 0;
+    }
+    .spinner {
+      width: 48px; height: 48px;
+      border: 4px solid var(--bg3);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 16px;
+    }
+    .spinner-dark {
+      display: inline-block;
+      width: 16px; height: 16px;
+      border: 2px solid rgba(255,255,255,0.3);
+      border-top-color: white;
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ====== QUALITY CHECK SCREEN ====== */
+    .qc-waveform-wrap {
+      position: relative;
+      background: var(--bg);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .qc-waveform {
+      width: 100%;
+      height: 120px;
+      display: block;
+    }
+    .playhead {
+      position: absolute;
+      top: 0; bottom: 0;
+      left: 0;
+      width: 2px;
+      background: var(--red);
+      transition: left 0.05s linear;
+      pointer-events: none;
+    }
+
+    .playback-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .playback-time {
+      font-size: 13px;
+      color: var(--text2);
+      font-family: 'SF Mono', monospace;
+    }
+
+    .qc-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--bg3);
+    }
+    .qc-item:last-child { border-bottom: none; }
+    .qc-icon {
+      width: 24px; height: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 50%;
+      font-size: 14px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .qc-pass .qc-icon { background: rgba(34,197,94,0.15); color: var(--green); }
+    .qc-fail .qc-icon { background: rgba(239,68,68,0.15); color: var(--red); }
+    .qc-label { font-size: 14px; font-weight: 600; }
+    .qc-detail { font-size: 12px; color: var(--text2); margin-top: 2px; }
+
+    .info-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 6px 0;
+      font-size: 13px;
+    }
+    .info-row span:first-child { color: var(--text2); }
+    .info-row span:last-child { font-weight: 600; }
+
+    .qc-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 20px;
+    }
+
+    /* ====== INSTRUCTIONS ====== */
+    .instructions {
+      margin-top: 20px;
+    }
+    .instructions h4 {
+      font-size: 14px;
+      margin-bottom: 10px;
+      color: var(--text2);
+    }
+    .step {
+      display: flex;
+      gap: 12px;
+      padding: 10px 0;
+    }
+    .step-num {
+      width: 28px; height: 28px;
+      background: var(--bg3);
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 700;
+      flex-shrink: 0;
+      color: var(--accent);
+    }
+    .step-text {
+      font-size: 14px;
+      color: var(--text2);
+      line-height: 1.5;
+      padding-top: 3px;
+    }
+
+    /* ====== AUDIO ELEMENT ====== */
+    #remoteAudio { display: none; }
+
+    /* ====== RESPONSIVE ====== */
+    @media (max-width: 480px) {
+      .main { padding: 12px; }
+      .card { padding: 16px; }
+      .hero-icon { width: 64px; height: 64px; font-size: 28px; }
+      .hero h2 { font-size: 18px; }
+      .room-code-value { font-size: 36px; letter-spacing: 8px; }
+      .rec-timer { font-size: 36px; }
+      .call-avatar { width: 80px; height: 80px; font-size: 32px; }
+    }
+
+    @media (min-width: 768px) {
+      .main { padding: 32px; }
+      .screen { max-width: 480px; }
+    }
+  </style>
+</head>
+<body>
+  <!-- HEADER -->
+  <div class="header">
+    <h1>🎙️ <span>Voice</span>Capture</h1>
+    <a href="index.html" class="back-link">← Annotation Platform</a>
+  </div>
+
+  <!-- STATUS -->
+  <div id="status" class="status">Ready</div>
+
+  <!-- REMOTE AUDIO ELEMENT -->
+  <audio id="remoteAudio" autoplay playsinline></audio>
+
+  <div class="main">
+
+    <!-- ===== HOME SCREEN ===== -->
+    <div id="homeScreen" class="screen">
+      <div class="hero">
+        <div class="hero-icon">🎙️</div>
+        <h2>Conversational Recording</h2>
+        <p>2 speakers — separate WAV files — zero bleed</p>
+      </div>
+
+      <div class="specs-badges">
+        <span class="badge">48 kHz</span>
+        <span class="badge">24-bit</span>
+        <span class="badge">WAV</span>
+        <span class="badge">Mono</span>
+      </div>
+
+      <!-- CREATE ROOM -->
+      <div class="card">
+        <div class="card-title">📞 New Recording Session</div>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Room create karo aur code share karo dusre speaker ke saath</p>
+        <button id="createBtn" class="btn btn-primary">📞 Create Room</button>
+      </div>
+
+      <div class="divider">ya</div>
+
+      <!-- JOIN ROOM -->
+      <div class="card">
+        <div class="card-title">🔗 Join Session</div>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Room code daalo jo tumhe mila hai</p>
+        <div class="input-group">
+          <input id="joinCode" class="code-input" type="tel" maxlength="4" placeholder="0000" inputmode="numeric" pattern="[0-9]*">
+          <button id="joinBtn" class="btn btn-primary btn-sm" style="min-width:100px;">🔗 Join</button>
+        </div>
+      </div>
+
+      <!-- HOW IT WORKS -->
+      <div class="instructions">
+        <h4>Kaise kaam karta hai?</h4>
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-text">Speaker 1: Room create karo → 4-digit code milega</div>
+        </div>
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-text">Speaker 2: Code daal ke join karo — call connect hogi</div>
+        </div>
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-text">Natural baat karo — sirf tumhara mic record hoga (zero bleed)</div>
+        </div>
+        <div class="step">
+          <div class="step-num">4</div>
+          <div class="step-text">Stop karo → quality check → download/upload WAV</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== WAITING SCREEN ===== -->
+    <div id="waitingScreen" class="screen" style="display:none;">
+      <div class="card">
+        <div class="room-code-box">
+          <div class="room-code-label">Room Code</div>
+          <div id="roomCodeDisplay" class="room-code-value">----</div>
+          <div class="room-actions">
+            <button id="copyCodeBtn" class="btn btn-outline btn-sm">📋 Copy</button>
+            <button id="shareBtn" class="btn btn-outline btn-sm">📤 Share</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="waiting-pulse">
+          <p>Speaker 2 ka wait ho raha hai<span class="waiting-dots"></span></p>
+          <p style="margin-top:8px; font-size:12px;">Code share karo WhatsApp/SMS pe</p>
+        </div>
+      </div>
+
+      <!-- MIC LEVEL -->
+      <div class="card">
+        <div class="card-title">🎤 Mic Check</div>
+        <div class="level-meter">
+          <div class="level-label">
+            <span>Audio Level</span>
+            <span id="levelVal">0%</span>
+          </div>
+          <div class="level-track">
+            <div id="levelBar" class="level-bar"></div>
+          </div>
+        </div>
+        <p style="color:var(--text2); font-size:12px;">Kuch bolo — bar hilna chahiye. Level 20-70% best hai.</p>
+      </div>
+
+      <button id="disconnectBtn" class="btn btn-outline" style="margin-top:8px;">❌ Cancel</button>
+    </div>
+
+    <!-- ===== CALL SCREEN ===== -->
+    <div id="callScreen" class="screen" style="display:none;">
+      <div class="call-status">
+        <div class="call-avatar">📞</div>
+        <h3>Connected!</h3>
+        <p>Room <strong id="callRoomCode"></strong></p>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🎤 Mic Level</div>
+        <div class="level-meter">
+          <div class="level-label">
+            <span>Audio Level</span>
+            <span id="levelVal2">0%</span>
+          </div>
+          <div class="level-track">
+            <div id="levelBar2" class="level-bar"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="call-buttons">
+        <button id="recBtn" class="btn btn-danger" style="display:none;">🔴 Start Recording</button>
+        <div id="guestWaitMsg" class="guest-wait-msg" style="display:none;">
+          Host recording start karega — baat karte raho
+        </div>
+        <button id="disconnectBtn2" class="btn btn-outline">❌ Disconnect</button>
+      </div>
+    </div>
+
+    <!-- ===== RECORDING SCREEN ===== -->
+    <div id="recordingScreen" class="screen" style="display:none;">
+      <div class="rec-header">
+        <div class="rec-indicator"></div>
+        <div id="recTimer" class="rec-timer">0:00.0</div>
+      </div>
+
+      <div class="card">
+        <div class="duration-bar-track">
+          <div id="durationBar" class="duration-bar"></div>
+        </div>
+        <div id="durationText" class="duration-text">Recording...</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">🎤 Mic Level</div>
+        <div class="level-meter">
+          <div class="level-label">
+            <span>Audio Level</span>
+            <span id="levelVal3">0%</span>
+          </div>
+          <div class="level-track">
+            <div id="levelBar3" class="level-bar"></div>
+          </div>
+        </div>
+      </div>
+
+      <button id="stopBtn" class="btn btn-danger" style="margin-top:16px;">⏹ Stop Recording</button>
+    </div>
+
+    <!-- ===== PROCESSING SCREEN ===== -->
+    <div id="processingScreen" class="screen" style="display:none;">
+      <div class="processing-box">
+        <div class="spinner"></div>
+        <p>Audio process ho raha hai...</p>
+        <p style="color:var(--text2); font-size:13px; margin-top:8px;">24-bit WAV encode ho raha hai</p>
+      </div>
+    </div>
+
+    <!-- ===== QUALITY CHECK SCREEN ===== -->
+    <div id="qualityScreen" class="screen" style="display:none;">
+      <div class="card">
+        <div class="card-title">📊 Waveform</div>
+        <div class="qc-waveform-wrap">
+          <canvas id="qcWaveform" class="qc-waveform"></canvas>
+          <div id="playhead" class="playhead"></div>
+        </div>
+        <div class="playback-controls">
+          <button id="playbackBtn" class="btn btn-outline btn-sm">▶ Play</button>
+          <span id="playbackTime" class="playback-time">0:00 / 0:00</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">✅ Quality Check</div>
+        <div id="qcChecks"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">📄 File Info</div>
+        <div id="fileInfo"></div>
+      </div>
+
+      <div class="qc-actions">
+        <button id="downloadBtn" class="btn btn-primary">💾 Download WAV</button>
+        <button id="uploadToAnnotateBtn" class="btn btn-outline">📤 Download & Open Annotation Platform</button>
+        <button id="reRecordBtn" class="btn btn-outline">🔄 Re-Record</button>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- PeerJS CDN -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="record.js"></script>
+</body>
+</html>
