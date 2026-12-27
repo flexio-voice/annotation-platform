@@ -885,6 +885,67 @@ section('Cross-channel Bleed Detection');
 })();
 
 
+// TURN / NETWORK VERDICT TESTS
+// ============================================================
+
+section('TURN & Network Verdict');
+
+(function(){
+  function normaliseTurnEntry(e){
+    if(!e||!e.urls)return null;
+    const urls=e.urls;
+    if(typeof urls==='string'&&urls.indexOf('stun:')===0)return null;
+    return {urls,username:e.username||'',credential:e.credential||''}}
+
+  assert(normaliseTurnEntry({urls:'stun:a:19302'})===null,'STUN entry rejected from TURN list');
+  assert(normaliseTurnEntry(null)===null,'null entry rejected');
+  assert(normaliseTurnEntry({username:'u'})===null,'entry without urls rejected');
+  let n=normaliseTurnEntry({urls:'turn:h:3478',username:'u',credential:'p'});
+  assert(n.urls==='turn:h:3478'&&n.username==='u'&&n.credential==='p','turn entry kept whole');
+  n=normaliseTurnEntry({urls:'turns:h:443?transport=tcp'});
+  assert(n.username===''&&n.credential==='','missing creds default to empty, not undefined');
+
+  // iceServers(): relay-only must drop STUN entirely
+  const STUN=[{urls:'stun:a'},{urls:'stun:b'}];
+  function iceServers(turn,relayOnly){
+    let list=turn.length?turn.slice():[];
+    if(!relayOnly)list=STUN.concat(list);
+    return list}
+  const T=[{urls:'turn:t:3478',username:'u',credential:'p'}];
+  assert(iceServers(T,false).length===3,'normal mode: STUN + TURN');
+  assert(iceServers(T,true).length===1,'relay mode: only TURN');
+  assert(iceServers(T,true)[0].urls==='turn:t:3478','relay mode keeps the TURN entry');
+  assert(iceServers([],false).length===2,'no TURN configured: STUN only');
+  assert(iceServers([],true).length===0,'relay mode without TURN yields nothing');
+
+  // verdict from probe results
+  function verdictOf(direct,relayOk){
+    if(!direct.host&&!direct.srflx&&!relayOk)return 'blocked';
+    if(relayOk)return 'relay-ready';
+    if(direct.srflx)return 'direct-maybe';
+    return 'no-turn'}
+  assert(verdictOf({host:true,srflx:true},true)==='relay-ready','STUN + TURN -> relay-ready');
+  assert(verdictOf({host:true,srflx:true},false)==='direct-maybe','STUN only -> direct-maybe');
+  assert(verdictOf({host:true,srflx:false},false)==='no-turn','host only -> no-turn');
+  assert(verdictOf({host:false,srflx:false},false)==='blocked','nothing -> blocked');
+  assert(verdictOf({host:false,srflx:false},true)==='relay-ready','relay rescues a blocked direct path');
+
+  // relay escalation: only after repeated failure, only once, only with TURN
+  function shouldEscalate(attempts,hasTurn,already){return attempts>=2&&hasTurn&&!already}
+  assert(shouldEscalate(1,true,false)===false,'no escalation on first failure');
+  assert(shouldEscalate(2,true,false)===true,'escalates on second failure');
+  assert(shouldEscalate(3,false,false)===false,'never escalates without TURN');
+  assert(shouldEscalate(3,true,true)===false,'never escalates twice');
+
+  // candidate-pair -> path
+  function pathOf(lt,rt){return (lt==='relay'||rt==='relay')?'relay':'direct'}
+  assert(pathOf('host','host')==='direct','host/host is direct');
+  assert(pathOf('srflx','srflx')==='direct','srflx/srflx is direct');
+  assert(pathOf('relay','srflx')==='relay','relay on either side counts as relay');
+  assert(pathOf('srflx','relay')==='relay','relay on remote side counts too');
+})();
+
+
 // ============================================================
 // RESULTS
 // ============================================================

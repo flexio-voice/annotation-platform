@@ -701,12 +701,21 @@ async function pickUpHandoff(){
   if(banner){banner.style.display='';banner.className='help';
     banner.innerHTML='<b>Recording tool se files aayi hain</b><br>'+
       (rec.spk2?'Dono speakers ki WAV load ho rahi hain — download/upload ki zaroorat nahi.'
+       :rec.spk2FileId?'Speaker 2 ki file pehle hi Drive pe chadh chuki hai. Sirf Speaker 1 upload hogi.'
                :'Ek speaker ki WAV load ho rahi hai (single-speaker mode).')}
-  if(!rec.spk2){
+  preUploadedSpk2={fileId:rec.spk2FileId||'',convId:rec.convId||''};
+  if(rec.convId&&meta.conv&&!meta.conv.id)meta.conv.id=rec.convId;
+  if(!rec.spk2&&!preUploadedSpk2.fileId){
     soloMode=true;const cb=$('#soloMode');if(cb)cb.checked=true;applySoloUI();
   }
   const f1=new File([rec.spk1.blob],rec.spk1.name||'speaker1.wav',{type:'audio/wav'});
   await loadAudio(0,f1);
+  if(!rec.spk2&&preUploadedSpk2.fileId&&spk[0]&&!spk[1]){
+    /* Speaker 2's audio is on Drive, not in this browser. Stand it in so
+       the workflow runs; the real file is already uploaded and is what
+       the annotator will load when they open the conversation. */
+    makeSoloPartner();onBothLoaded();
+  }
   if(rec.spk2&&rec.spk2.blob){
     const f2=new File([rec.spk2.blob],rec.spk2.name||'speaker2.wav',{type:'audio/wav'});
     await loadAudio(1,f2);
@@ -726,6 +735,11 @@ async function pickUpHandoff(){
    places where a fake speaker would reach the client - the Drive
    upload, the metadata form and the exported record - are guarded. */
 let soloMode=false;
+/* Speaker 2 may already be on Drive: the recording tool can hand the
+   guest an upload session so their file goes straight to Drive instead
+   of crossing the peer link. When that happened we must not upload it
+   a second time. */
+let preUploadedSpk2={fileId:'',convId:''};
 function makeSoloPartner(){
   const a=spk[0];if(!a||spk[1])return;
   const x=new Float32Array(a.n);
@@ -788,6 +802,9 @@ $('#uploadDriveBtn').onclick=async()=>{
   try{
     const files=[[c.id+'_spk1.wav',new Uint8Array(await spk[0].file.arrayBuffer())]];
     if(!soloMode&&spk[1]&&spk[1].file)files.push([c.id+'_spk2.wav',new Uint8Array(await spk[1].file.arrayBuffer())]);
+    if(preUploadedSpk2.fileId&&preUploadedSpk2.convId===c.id){
+      uploadedFileIds.spk2=preUploadedSpk2.fileId;   // already on Drive
+    }
     const all=files.reduce((a,f)=>a+f[1].length,0);let done=0;
     for(const [name,data] of files){
       $('#uploadMsg').textContent='Uploading: '+name+' ...';
@@ -802,8 +819,12 @@ $('#uploadDriveBtn').onclick=async()=>{
     currentConvId=c.id;
     // Save conversation record
     await api({action:'saveConversation',userId:currentUser.userId,
-      record:{conversation:c,speakers:soloMode?meta.spk.slice(0,1):meta.spk,speakerCount:soloMode?1:2,durationSec:+total.toFixed(3),segments:[]},
-      spk1FileId:uploadedFileIds.spk1,spk2FileId:soloMode?'':uploadedFileIds.spk2,status:'Uploaded'});
+      record:{conversation:c,
+        speakers:(soloMode&&!preUploadedSpk2.fileId)?meta.spk.slice(0,1):meta.spk,
+        speakerCount:(soloMode&&!preUploadedSpk2.fileId)?1:2,durationSec:+total.toFixed(3),segments:[]},
+      spk1FileId:uploadedFileIds.spk1,
+      spk2FileId:preUploadedSpk2.fileId&&preUploadedSpk2.convId===c.id?preUploadedSpk2.fileId
+                 :(soloMode?'':uploadedFileIds.spk2),status:'Uploaded'});
     $('#uploadMsg').className='ok';$('#uploadMsg').textContent='✓ Upload complete! Opening annotation page...';
     // Show annotate nav
     $('#navAnnotate').style.display='';

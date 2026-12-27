@@ -7,6 +7,38 @@
    Security-hardened: frozen config, input sanitization, CSP
    ============================================================ */
 
+/* ====== iOS / SAFARI COMPATIBILITY ======
+   Older iOS Safari exposes only webkitAudioContext, and every context
+   starts suspended until a user gesture resumes it. One helper covers
+   both so the rest of the file does not have to care. */
+const AudioCtor = (typeof AudioContext !== 'undefined') ? AudioContext
+                : (typeof webkitAudioContext !== 'undefined') ? webkitAudioContext
+                : null;
+
+function makeAudioCtx(opts) {
+  if (!AudioCtor) throw new Error('Is browser mein audio support nahi hai');
+  var ctx;
+  try { ctx = new AudioCtor(opts || {}); }
+  catch(e) { ctx = new AudioCtor(); }          // iOS rejects some option sets
+  if (ctx.state === 'suspended' && ctx.resume) { try { ctx.resume(); } catch(e) {} }
+  return ctx;
+}
+
+/* Safari suspends audio that was not started inside a gesture. Resume
+   every live context on the first touch so playback and metering work. */
+function unlockAudioOnGesture() {
+  function unlock() {
+    [audioCtx, meterCtx, playbackCtx].forEach(function(c) {
+      if (c && c.state === 'suspended' && c.resume) { try { c.resume(); } catch(e) {} }
+    });
+    var a = document.getElementById('remoteAudio');
+    if (a && a.paused && a.srcObject) { a.play().catch(function(){}); }
+  }
+  ['touchend', 'click'].forEach(function(ev) {
+    document.addEventListener(ev, unlock, { passive: true });
+  });
+}
+
 /* ====== SECURITY: anti-clickjacking (GitHub Pages can't send X-Frame-Options) ====== */
 try {
   if (window.top !== window.self) {
@@ -58,6 +90,86 @@ const ICE_SERVERS = Object.freeze([
   Object.freeze({ urls: 'stun:stun.stunprotocol.org:3478' }),
   Object.freeze({ urls: 'stun:stun.voip.blackberry.com:3478' })
 ]);
+
+/* ============================================================
+   TURN
+   STUN alone only works when both NATs allow a direct path.
+   Indian mobile carriers commonly use symmetric NAT, where two
+   phones on mobile data cannot reach each other at all without a
+   relay. TURN credentials come from config.js — either fetched
+   fresh from a provider URL or listed statically. Without them
+   the app still runs, but says so plainly instead of failing
+   with a mysterious timeout.
+   ============================================================ */
+let turnServers = [];          // resolved at runtime
+let turnReady = false;         // a fetch has been attempted
+let turnSource = 'none';       // 'url' | 'static' | 'none'
+
+function haveTurn() { return turnServers.length > 0; }
+
+function iceServers(relayOnly) {
+  var list = haveTurn() ? turnServers.slice() : [];
+  if (!relayOnly) list = ICE_SERVERS.concat(list);
+  return list;
+}
+
+function peerConfig(relayOnly) {
+  var cfg = { iceServers: iceServers(relayOnly) };
+  if (relayOnly) cfg.iceTransportPolicy = 'relay';
+  return { config: cfg, debug: 0 };
+}
+
+function normaliseTurnEntry(e) {
+  if (!e || !e.urls) return null;
+  var urls = e.urls;
+  if (typeof urls === 'string' && urls.indexOf('stun:') === 0) return null;  // STUN handled separately
+  return { urls: urls, username: e.username || '', credential: e.credential || '' };
+}
+
+async function loadTurnServers() {
+  if (turnReady) return turnServers;
+  turnReady = true;
+  turnServers = [];
+
+  /* static entries first — they need no network round trip */
+  try {
+    if (typeof TURN_SERVERS !== 'undefined' && TURN_SERVERS && TURN_SERVERS.length) {
+      TURN_SERVERS.forEach(function(e) {
+        var n = normaliseTurnEntry(e);
+        if (n) turnServers.push(n);
+      });
+      if (turnServers.length) turnSource = 'static';
+    }
+  } catch(e) {}
+
+  /* provider URL — fresh credentials, cached for this tab */
+  try {
+    if (typeof TURN_CREDENTIALS_URL !== 'undefined' && TURN_CREDENTIALS_URL) {
+      var cached = null;
+      try { cached = JSON.parse(sessionStorage.getItem('vc_turn') || 'null'); } catch(e) {}
+      if (cached && cached.exp > Date.now() && Array.isArray(cached.list) && cached.list.length) {
+        cached.list.forEach(function(e) { var n = normaliseTurnEntry(e); if (n) turnServers.push(n); });
+        turnSource = 'url';
+      } else {
+        var ctrl = new AbortController();
+        var to = setTimeout(function(){ ctrl.abort(); }, 6000);
+        var res = await fetch(TURN_CREDENTIALS_URL, { signal: ctrl.signal });
+        clearTimeout(to);
+        var data = await res.json();
+        var arr = Array.isArray(data) ? data : (data && data.iceServers) ? data.iceServers : [];
+        var fresh = [];
+        arr.forEach(function(e) { var n = normaliseTurnEntry(e); if (n) { turnServers.push(n); fresh.push(n); } });
+        if (fresh.length) {
+          turnSource = 'url';
+          try { sessionStorage.setItem('vc_turn', JSON.stringify({ exp: Date.now() + 30*60*1000, list: fresh })); } catch(e) {}
+        }
+      }
+    }
+  } catch(e) { /* offline or bad key — fall through to STUN-only */ }
+
+  if (!turnServers.length) turnSource = 'none';
+  return turnServers;
+}
 
 const PEERJS_CONFIG = Object.freeze({ config: Object.freeze({ iceServers: ICE_SERVERS }), debug: 0 });
 
@@ -179,12 +291,14 @@ function failJoin(msg) {
 }
 
 /* ====== PEER SETUP WITH RETRY ====== */
+let forceRelay = false;      // set after a direct attempt fails
+
 function initPeer(id, attempt) {
   attempt = attempt || 0;
   return new Promise(function(resolve, reject) {
     try {
       if (peer) { try { peer.destroy(); } catch(e) {} peer = null; }
-      peer = new Peer(id, PEERJS_CONFIG);
+      peer = new Peer(id, peerConfig(forceRelay));
       var settled = false;
 
       var timer = setTimeout(function() {
@@ -418,7 +532,7 @@ async function runHeadphoneCheck() {
 
   var ctx = null, osc = null, gain = null;
   try {
-    ctx = new AudioContext();
+    ctx = makeAudioCtx();
     var analyser = ctx.createAnalyser();
     analyser.fftSize = 4096;
     analyser.smoothingTimeConstant = 0;
@@ -592,10 +706,152 @@ function localEnvelopeFrom(samples, sampleRate) {
   return out;
 }
 
+/* ============================================================
+   CONNECTION PATH
+   Whether the media went direct or through a relay decides how
+   well this will work for the next pair of users, so it is read
+   from the live stats rather than guessed.
+   ============================================================ */
+let connPath = null;           // 'direct' | 'relay' | null
+
+async function reportConnectionPath(pc) {
+  if (!pc || !pc.getStats) return;
+  try {
+    var stats = await pc.getStats();
+    var pairId = null, pairs = {}, cands = {};
+    stats.forEach(function(r) {
+      if (r.type === 'transport' && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
+      if (r.type === 'candidate-pair') pairs[r.id] = r;
+      if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands[r.id] = r;
+    });
+    if (!pairId) {
+      for (var k in pairs) if (pairs[k].nominated && pairs[k].state === 'succeeded') { pairId = k; break; }
+    }
+    var pair = pairId ? pairs[pairId] : null;
+    if (!pair) return;
+    var lt = cands[pair.localCandidateId], rt = cands[pair.remoteCandidateId];
+    var relay = (lt && lt.candidateType === 'relay') || (rt && rt.candidateType === 'relay');
+    connPath = relay ? 'relay' : 'direct';
+    var el = $('#connPath');
+    if (el) {
+      el.style.display = 'inline';
+      el.textContent = relay ? '\u00b7 relay' : '\u00b7 direct';
+      el.title = relay ? 'TURN relay ke through — mobile data pe yahi hota hai'
+                       : 'Seedha peer-to-peer — sabse tez';
+    }
+  } catch(e) {}
+}
+
+/* ============================================================
+   PRE-FLIGHT NETWORK CHECK
+   Gathers ICE candidates on a throwaway connection to find out,
+   before anyone records anything, whether this network can make
+   a call at all and whether it will need a relay.
+   ============================================================ */
+let netCheck = null;    // { host, srflx, relay, verdict }
+
+function probeIce(servers, policy, ms) {
+  return new Promise(function(resolve) {
+    var found = { host: false, srflx: false, relay: false };
+    var pc;
+    try {
+      var cfg = { iceServers: servers };
+      if (policy) cfg.iceTransportPolicy = policy;
+      pc = new RTCPeerConnection(cfg);
+    } catch(e) { resolve(found); return; }
+    var done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      try { pc.close(); } catch(e) {}
+      resolve(found);
+    }
+    pc.onicecandidate = function(e) {
+      if (!e.candidate) { finish(); return; }
+      var t = e.candidate.type || (e.candidate.candidate.match(/ typ (\w+)/) || [])[1];
+      if (t === 'host') found.host = true;
+      else if (t === 'srflx' || t === 'prflx') found.srflx = true;
+      else if (t === 'relay') found.relay = true;
+      if (found.relay) finish();              // nothing better to learn
+    };
+    try {
+      pc.createDataChannel('probe');
+      pc.createOffer().then(function(o){ return pc.setLocalDescription(o); }).catch(finish);
+    } catch(e) { finish(); return; }
+    setTimeout(finish, ms || 6000);
+  });
+}
+
+async function runNetworkCheck() {
+  setNetCheckUI('running', 'Network check chal raha hai...');
+  await loadTurnServers();
+
+  var direct = await probeIce(ICE_SERVERS, null, 6000);
+  var relayOk = false;
+  if (haveTurn()) {
+    var r = await probeIce(turnServers, 'relay', 7000);
+    relayOk = r.relay;
+  }
+
+  var verdict;
+  if (!direct.host && !direct.srflx && !relayOk) verdict = 'blocked';
+  else if (relayOk) verdict = 'relay-ready';
+  else if (direct.srflx) verdict = 'direct-maybe';
+  else verdict = 'no-turn';
+
+  netCheck = { host: direct.host, srflx: direct.srflx, relay: relayOk, verdict: verdict, turn: turnSource };
+  renderNetCheck();
+  return netCheck;
+}
+
+function renderNetCheck() {
+  if (!netCheck) return;
+  var msg, kind;
+  switch (netCheck.verdict) {
+    case 'relay-ready':
+      kind = 'good';
+      msg = '\u2713 Network theek hai. TURN relay bhi chaalu hai \u2014 mobile data se mobile data pe bhi call banegi.';
+      break;
+    case 'direct-maybe':
+      kind = 'warn';
+      msg = '\u26A0 STUN chal raha hai, par TURN relay set nahi hai. WiFi pe call aksar ban jayegi. '
+          + 'Dono log mobile data pe honge to shayad connect na ho \u2014 tab relay chahiye hoga.';
+      break;
+    case 'no-turn':
+      kind = 'bad';
+      msg = '\u2717 Sirf local network dikha, internet tak raasta nahi mila. WiFi/data check karo. '
+          + 'TURN relay bhi set nahi hai.';
+      break;
+    default:
+      kind = 'bad';
+      msg = '\u2717 Koi raasta nahi mila \u2014 ye network WebRTC block kar raha hai. '
+          + 'Dusra network try karo, ya TURN relay set karwao.';
+  }
+  setNetCheckUI(kind, msg);
+}
+
+function setNetCheckUI(state, msg) {
+  var box = $('#netCheckResult'), btn = $('#netCheckBtn');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = msg;
+    box.style.color = state === 'good' ? 'var(--green)'
+                    : state === 'warn' ? 'var(--yellow)'
+                    : state === 'running' ? 'var(--text2)'
+                    : 'var(--red)';
+  }
+  if (btn) {
+    btn.disabled = (state === 'running');
+    btn.innerHTML = state === 'running'
+      ? '<span class="spinner-dark"></span> Check ho raha hai...'
+      : '\uD83D\uDCF6 Network Check Karo';
+  }
+}
+
 /* ====== AUDIO METER (rAF-based for performance) ====== */
 function startMeter(stream) {
   try {
-    meterCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+    meterCtx = makeAudioCtx({ sampleRate: SAMPLE_RATE });
     meterAnalyser = meterCtx.createAnalyser();
     meterAnalyser.fftSize = 512;
     meterCtx.createMediaStreamSource(stream).connect(meterAnalyser);
@@ -803,6 +1059,18 @@ function tryIceRestart() {
   iceRestartAttempts++;
   setStatus('\u26A0 Reconnecting... (' + iceRestartAttempts + '/' + MAX_ICE_RESTARTS + ')', 'warning');
 
+  /* A direct path that keeps failing usually means symmetric NAT on
+     one side, which no number of restarts will fix. Escalate to the
+     relay once instead of burning all the attempts. */
+  if (iceRestartAttempts >= 2 && haveTurn() && !forceRelay) {
+    forceRelay = true;
+    setStatus('\u26A0 Direct raasta nahi bana \u2014 relay se try kar rahe hain...', 'warning');
+    try {
+      var pc0 = mediaConn.peerConnection;
+      if (pc0.setConfiguration) pc0.setConfiguration({ iceServers: iceServers(true), iceTransportPolicy: 'relay' });
+    } catch(e) {}
+  }
+
   try {
     var pc = mediaConn.peerConnection;
     if (pc.restartIce) {
@@ -851,8 +1119,7 @@ function startRecording(stream) {
   recordedChunks = [];
   totalSamplesRecorded = 0;
 
-  try { audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE }); }
-  catch(e) { audioCtx = new AudioContext(); }
+  audioCtx = makeAudioCtx({ sampleRate: SAMPLE_RATE });
 
   var source = audioCtx.createMediaStreamSource(stream);
   var useWorklet = false;
@@ -1143,7 +1410,7 @@ function drawWaveform(canvas, samples, sampleRate) {
 function playRecording(samples) {
   if (isPlaying) { stopPlayback(); return; }
   try {
-    playbackCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+    playbackCtx = makeAudioCtx({ sampleRate: SAMPLE_RATE });
     var buffer = playbackCtx.createBuffer(1, samples.length, SAMPLE_RATE);
     buffer.getChannelData(0).set(samples);
     playbackSource = playbackCtx.createBufferSource();
@@ -1210,7 +1477,8 @@ function handleDataMessage(data) {
   if (typeof data.type !== 'string') return;
   // Security: only allow known message types
   var allowed = ['hb','startRecording','stopRecording','ready',
-                 'file-offer','file-accept','file-meta','file-done','file-ack','file-abort'];
+                 'file-offer','file-accept','file-meta','file-done','file-ack','file-abort',
+                 'upload-session','upload-done'];
   if (allowed.indexOf(data.type) === -1) return;
 
   switch (data.type) {
@@ -1223,6 +1491,8 @@ function handleDataMessage(data) {
     case 'file-done':    onFileDone(data);   return;
     case 'file-ack':     onFileAck();        return;
     case 'file-abort':   onFileAbort();      return;
+    case 'upload-session': onUploadSession(data); return;
+    case 'upload-done':    onUploadDone(data);    return;
   }
 }
 
@@ -1245,6 +1515,7 @@ let ftRecv = null;       // { name, size, speaker, lang, received, parts }
 let peerWavBlob = null;  // the other speaker's finished WAV
 let peerWavName = '';
 let peerWavSpeaker = '';
+let peerWavVerified = false;
 
 function ftReset() {
   ftSending = false;
@@ -1275,14 +1546,17 @@ function offerFileToPeer() {
   });
 }
 
-function onFileAccept() {
+async function onFileAccept() {
   if (myRole !== 'guest' || !wavBlob || ftSending) return;
   ftSending = true;
   ftAbort = false;
+  setFtStatus('File verify kar raha hu...', 'info');
+  var hash = await sha256Hex(wavBlob);
   sendData({
     type: 'file-meta',
     name: wavFileName(),
     size: wavBlob.size,
+    sha256: hash,
     speaker: localStorage.getItem('vc_speakerName') || 'spk2',
     lang: localStorage.getItem('vc_language') || ''
   });
@@ -1342,22 +1616,29 @@ function onFileAck() {
 function onFileOffer(msg) {
   if (myRole !== 'host') return;
   if (typeof msg.size !== 'number' || msg.size <= 0 || msg.size > 400 * 1024 * 1024) return;
-  ftRecv = {
-    name: sanitizeFileName(msg.name),
-    size: msg.size,
-    speaker: sanitizeInput(msg.speaker || 'spk2'),
-    lang: sanitizeInput(msg.lang || ''),
-    received: 0,
-    parts: []
-  };
-  setFtStatus('Doosre speaker ki file aa rahi hai...', 'info');
-  setFtProgress(0, 'Le raha hu');
-  sendData({ type: 'file-accept' });
+
+  /* Prefer sending the guest straight to Drive. Only fall back to
+     pulling 25 MB across the peer link if that is not possible. */
+  offerDirectUpload(msg).then(function(ok) {
+    if (ok) return;
+    ftRecv = {
+      name: sanitizeFileName(msg.name), size: msg.size,
+      speaker: sanitizeInput(msg.speaker || 'spk2'),
+      lang: sanitizeInput(msg.lang || ''), received: 0, parts: []
+    };
+    setFtStatus('Doosre speaker ki file aa rahi hai...', 'info');
+    setFtProgress(0, 'Le raha hu');
+    sendData({ type: 'file-accept' });
+  });
+  return;
 }
 
 function onFileMeta(msg) {
   if (myRole !== 'host') return;
   if (!ftRecv) onFileOffer(msg);
+  if (ftRecv && typeof msg.sha256 === 'string' && /^[0-9a-f]{64}$/.test(msg.sha256)) {
+    ftRecv.sha256 = msg.sha256;
+  }
 }
 
 function fileRecvChunk(buf) {
@@ -1376,15 +1657,31 @@ function onFileDone(msg) {
     ftRecv = null;
     return;
   }
-  peerWavBlob = new Blob(ftRecv.parts, { type: 'audio/wav' });
-  peerWavName = ftRecv.name;
-  peerWavSpeaker = ftRecv.speaker;
+  var assembled = new Blob(ftRecv.parts, { type: 'audio/wav' });
+  var expected = ftRecv.sha256 || null;
+  var meta = { name: ftRecv.name, speaker: ftRecv.speaker };
   ftRecv = null;
-  sendData({ type: 'file-ack' });
-  setFtProgress(1, 'Mil gaya');
-  setFtStatus('\u2713 Dono speakers ki file tumhare paas hai', 'success');
-  renderPeerFileBox();
-  updateHandoffButton();
+  setFtProgress(1, 'Verify ho raha hai');
+  setFtStatus('File aa gayi \u2014 verify kar raha hu...', 'info');
+
+  sha256Hex(assembled).then(function(got) {
+    if (expected && got && got !== expected) {
+      setFtStatus('\u2717 File transfer mein kharabi \u2014 dobara bhejne ko bolo', 'error');
+      sendData({ type: 'file-abort' });
+      return;
+    }
+    peerWavBlob = assembled;
+    peerWavName = meta.name;
+    peerWavSpeaker = meta.speaker;
+    peerWavVerified = !!(expected && got && got === expected);
+    sendData({ type: 'file-ack' });
+    setFtProgress(1, 'Mil gaya');
+    setFtStatus(peerWavVerified
+      ? '\u2713 Dono speakers ki file tumhare paas hai \u2014 SHA-256 verified, byte-for-byte same'
+      : '\u2713 Dono speakers ki file tumhare paas hai', 'success');
+    renderPeerFileBox();
+    updateHandoffButton();
+  });
 }
 
 function onFileAbort() {
@@ -1394,11 +1691,176 @@ function onFileAbort() {
   setFtStatus('Transfer ruk gaya \u2014 dobara try karo', 'error');
 }
 
+/* The data channel is reliable and ordered, so bytes cannot silently
+   reorder, but "cannot" is not the same as "checked". The sender hashes
+   the file, the receiver hashes what it assembled, and the two must
+   match before the file counts as received. Without this the only
+   guarantee was a byte count, which an out-of-order or duplicated
+   chunk would still satisfy. */
+async function sha256Hex(blob) {
+  try {
+    if (!crypto || !crypto.subtle) return null;
+    var buf = await blob.arrayBuffer();
+    var d = await crypto.subtle.digest('SHA-256', buf);
+    return Array.prototype.map.call(new Uint8Array(d), function(b) {
+      return b.toString(16).padStart(2, '0');
+    }).join('');
+  } catch(e) { return null; }
+}
+
 function sanitizeFileName(n) {
   if (typeof n !== 'string') return 'speaker2.wav';
   var clean = n.replace(/[^\w.\-]/g, '_').slice(0, 120);
   if (!/\.wav$/i.test(clean)) clean += '.wav';
   return clean;
+}
+
+/* ============================================================
+   DIRECT-TO-DRIVE UPLOAD
+   The expensive part of a relayed call is pushing a 25 MB WAV down
+   the peer link. It does not have to go that way at all.
+
+   startUpload needs a logged-in user; chunk does not — it only
+   needs the session the authenticated call created. So the host,
+   who is signed in to the platform, opens an upload session for
+   the guest's file and passes the session id over the data
+   channel. The guest then sends its bytes straight to Drive at
+   full internet speed. Nothing large crosses the peer link, the
+   relay cost is a few control messages, and the backend is
+   untouched — this is the same request pair the platform already
+   uses to upload today.
+
+   Falls back to the peer transfer when the host is not signed in
+   or Drive refuses.
+   ============================================================ */
+
+const DDU_CHUNK = 4 * 1024 * 1024;     // same size app.js already uses
+let ddu = null;        // guest side: { sid, convId, name }
+let peerDriveFileId = '';
+let peerDriveConvId = '';
+
+function platformUserId() {
+  try { return localStorage.getItem('aap_userId') || ''; } catch(e) { return ''; }
+}
+function platformLanguageName() {
+  try { return localStorage.getItem('aap_userLang') || ''; } catch(e) { return ''; }
+}
+function apiUrl() {
+  try { return (typeof API_URL !== 'undefined' && API_URL) ? API_URL : ''; } catch(e) { return ''; }
+}
+function canDirectUpload() {
+  return !!(platformUserId() && apiUrl() && roomCode);
+}
+
+/* Derived from the room code so both sides, and the upload form
+   later, always agree on one id without anyone typing it. */
+function conversationIdFor() {
+  var lang = (localStorage.getItem('vc_language') || 'xx').toUpperCase();
+  return (lang + '-' + String(roomCode || '').toUpperCase()).replace(/[^\w-]/g, '').slice(0, 60);
+}
+
+function apiCall(body) {
+  return fetch(apiUrl(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(body)
+  }).then(function(r) { return r.json(); });
+}
+
+function blobChunkToBase64(blob) {
+  return new Promise(function(resolve, reject) {
+    var fr = new FileReader();
+    fr.onload = function() { resolve(String(fr.result).split(',')[1]); };
+    fr.onerror = function() { reject(new Error('read fail')); };
+    fr.readAsDataURL(blob);
+  });
+}
+
+/* ---------- host: open the session ---------- */
+
+async function offerDirectUpload(guestMeta) {
+  if (!canDirectUpload()) return false;
+  var convId = conversationIdFor();
+  var language = platformLanguageName();
+  if (!language) return false;
+  var name = convId + '_spk2.wav';
+  try {
+    var r = await apiCall({
+      action: 'startUpload',
+      userId: platformUserId(),
+      language: language,
+      conv: convId,
+      name: name,
+      size: guestMeta.size
+    });
+    if (!r || !r.ok || !r.id) return false;
+    peerDriveConvId = convId;
+    sendData({ type: 'upload-session', sid: r.id, convId: convId, name: name, size: guestMeta.size });
+    setFtStatus('Guest seedha Drive pe upload kar raha hai \u2014 relay nahi lagega', 'info');
+    setFtProgress(0, 'Drive upload');
+    return true;
+  } catch(e) { return false; }
+}
+
+/* ---------- guest: upload straight to Drive ---------- */
+
+async function onUploadSession(msg) {
+  if (myRole !== 'guest' || !wavBlob) return;
+  if (!msg || typeof msg.sid !== 'string' || !/^[\w-]{8,64}$/.test(msg.sid)) return;
+  if (!apiUrl()) { setFtStatus('Server set nahi hai \u2014 peer transfer se bhejta hu', 'warning'); offerFileToPeer(); return; }
+  if (ddu) return;
+  ddu = { sid: msg.sid, convId: String(msg.convId || ''), name: String(msg.name || '') };
+
+  setFtStatus('Apni file seedha Drive pe bhej raha hu (relay nahi lagega)...', 'info');
+  setFtProgress(0, 'Drive upload');
+
+  var total = wavBlob.size, done = 0, fileId = '';
+  try {
+    for (var off = 0; off < total; off += DDU_CHUNK) {
+      if (ftAbort) throw new Error('rok diya');
+      var part = wavBlob.slice(off, Math.min(off + DDU_CHUNK, total));
+      var b64 = await blobChunkToBase64(part);
+      var res = null, lastErr = '';
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try {
+          res = await apiCall({ action: 'chunk', id: ddu.sid, offset: off, data: b64 });
+          if (res && res.ok) break;
+          lastErr = (res && res.error) || 'unknown';
+          if (res && !res.retry) break;              // a rejection, not a blip
+        } catch(e) { lastErr = e.message; }
+        await new Promise(function(r){ setTimeout(r, 1200 * (attempt + 1)); });
+      }
+      if (!res || !res.ok) throw new Error(lastErr || 'upload fail');
+      if (res.fileId) fileId = res.fileId;
+      done += part.size;
+      setFtProgress(done / total, 'Drive upload');
+    }
+  } catch(e) {
+    ddu = null;
+    setFtStatus('Drive upload fail (' + e.message + ') \u2014 peer transfer try karo', 'error');
+    var b = $('#ftSendBtn');
+    if (b) { b.style.display = 'flex'; b.disabled = false; }
+    return;
+  }
+
+  sendData({ type: 'upload-done', fileId: fileId, convId: ddu.convId });
+  setFtProgress(1, 'Drive upload');
+  setFtStatus(fileId
+    ? '\u2713 Tumhari file Drive pe chadh gayi. Host ab dono annotate kar sakta hai.\nFile ID: ' + fileId
+    : '\u2713 Upload poora hua', 'success');
+}
+
+/* ---------- host: record what the guest uploaded ---------- */
+
+function onUploadDone(msg) {
+  if (myRole !== 'host') return;
+  if (!msg || typeof msg.fileId !== 'string' || !/^[\w-]{10,80}$/.test(msg.fileId)) return;
+  peerDriveFileId = msg.fileId;
+  peerDriveConvId = String(msg.convId || peerDriveConvId || '');
+  setFtProgress(1, 'Drive upload');
+  setFtStatus('\u2713 Doosre speaker ki file Drive pe pahunch gayi \u2014 peer transfer ki zaroorat nahi padi', 'success');
+  renderPeerFileBox();
+  updateHandoffButton();
 }
 
 /* ---------- transfer UI ---------- */
@@ -1423,17 +1885,57 @@ function setFtStatus(msg, kind) {
 
 function renderPeerFileBox() {
   var el = $('#peerFileBox');
-  if (!el || !peerWavBlob) return;
+  if (!el) return;
+  if (!peerWavBlob && peerDriveFileId) {
+    el.style.display = 'block';
+    el.innerHTML =
+      '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
+      '<div class="info-row"><span>Speaker 2</span><span style="color:var(--green)">Drive pe chadh chuki \u2713</span></div>' +
+      '<div class="info-row"><span>Conversation ID</span><span>' + (peerDriveConvId || '-') + '</span></div>';
+    var h2 = $('#ftHint');
+    if (h2) h2.textContent = 'Speaker 2 ki file seedhe Drive pe gayi \u2014 relay data kharch nahi hua. Ab "Annotation Platform pe bhejo" dabao.';
+    return;
+  }
+  if (!peerWavBlob) return;
   el.style.display = 'block';
   el.innerHTML =
     '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
-    '<div class="info-row"><span>Speaker 2 (' + peerWavSpeaker + ')</span><span>' + (peerWavBlob.size/1048576).toFixed(1) + ' MB</span></div>';
+    '<div class="info-row"><span>Speaker 2 (' + peerWavSpeaker + ')</span><span>' + (peerWavBlob.size/1048576).toFixed(1) + ' MB</span></div>' +
+    (peerWavVerified ? '<div class="info-row"><span>Integrity</span><span style="color:var(--green)">SHA-256 verified \u2713</span></div>' : '');
   var note = $('#ftHint');
   if (note) note.textContent = 'Dono files tumhare paas hain. Ab "Annotation Platform pe bhejo" dabao.';
 }
 
 /* Decide what the transfer card should show, each time the quality
    screen opens. Host receives, guest sends. */
+/* The data channel has its own ICE transport, so the file may relay even
+   when the audio went direct. Relayed bytes are the scarce resource: a
+   25 MB WAV through TURN costs ~51 MB of quota, roughly seven times the
+   whole rest of the call. Worth knowing before pushing it through. */
+let dataPath = null;            // 'direct' | 'relay' | null
+
+async function readDataPath() {
+  try {
+    var pc = conn && conn.peerConnection;
+    if (!pc || !pc.getStats) return null;
+    var stats = await pc.getStats();
+    var pairId = null, pairs = {}, cands = {};
+    stats.forEach(function(r) {
+      if (r.type === 'transport' && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
+      if (r.type === 'candidate-pair') pairs[r.id] = r;
+      if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands[r.id] = r;
+    });
+    if (!pairId) for (var k in pairs) if (pairs[k].nominated && pairs[k].state === 'succeeded') { pairId = k; break; }
+    var pair = pairId ? pairs[pairId] : null;
+    if (!pair) return null;
+    var lt = cands[pair.localCandidateId], rt = cands[pair.remoteCandidateId];
+    dataPath = ((lt && lt.candidateType === 'relay') || (rt && rt.candidateType === 'relay')) ? 'relay' : 'direct';
+    return dataPath;
+  } catch(e) { return null; }
+}
+
+function estimateRelayMB(bytes) { return (bytes * 2 / 1048576).toFixed(0); }
+
 function setupTransferCard() {
   var card = $('#ftCard');
   var btn = $('#ftSendBtn');
@@ -1448,6 +1950,24 @@ function setupTransferCard() {
     if (hint) hint.textContent = live
       ? 'Annotation ke liye dono speakers ki file ek saath chahiye. Apni file host ko bhej do \u2014 wahi dono upload karega.'
       : 'Call end ho chuki hai, file bhej nahi sakte. Apni WAV download karke host ko manually bhej do.';
+
+    /* On a relayed data channel the transfer is by far the most
+       expensive thing in the whole call, so say so and let the guest
+       pick the free route instead. */
+    if (live) readDataPath().then(function(path) {
+      var warn = $('#ftRelayWarn');
+      if (!warn) return;
+      if (path === 'relay' && wavBlob) {
+        warn.style.display = 'block';
+        warn.innerHTML = 'Ye call <strong>relay</strong> se chal rahi hai. File bhejne mein ~'
+          + estimateRelayMB(wavBlob.size) + ' MB relay data lagega aur time bhi.<br>'
+          + 'Sasta aur tez raasta: <strong>Download WAV</strong> dabao aur host ko WhatsApp se bhej do.';
+        if (btn) btn.className = 'btn btn-outline';
+      } else {
+        warn.style.display = 'none';
+        if (btn) btn.className = 'btn btn-primary';
+      }
+    });
   } else {
     if (btn) btn.style.display = 'none';
     if (peerWavBlob) { renderPeerFileBox(); }
@@ -1489,6 +2009,7 @@ function setupMediaConn(call) {
         }
       } else if (iceState === 'connected' || iceState === 'completed') {
         iceRestartAttempts = 0;
+        reportConnectionPath(call.peerConnection);
         if (isRecording) {
           setStatus('\uD83D\uDD34 Recording...', 'recording');
         } else if (state === STATE.CALL_ACTIVE) {
@@ -1501,7 +2022,20 @@ function setupMediaConn(call) {
   call.on('stream', function(remote) {
     remoteStream = remote;
     var audio = $('#remoteAudio');
-    if (audio) { audio.srcObject = remote; audio.play().catch(function(){}); }
+    if (audio) {
+      audio.srcObject = remote;
+      audio.setAttribute('playsinline', '');
+      audio.play().catch(function() {
+        /* Safari blocks until a gesture — retry on the next tap */
+        var retry = function() {
+          audio.play().catch(function(){});
+          document.removeEventListener('touchend', retry);
+          document.removeEventListener('click', retry);
+        };
+        document.addEventListener('touchend', retry, { passive: true });
+        document.addEventListener('click', retry, { passive: true });
+      });
+    }
     onCallConnected();
   });
   call.on('close', function() {
@@ -1513,7 +2047,8 @@ function setupMediaConn(call) {
 }
 
 /* ====== MAIN FLOWS ====== */
-function handleCreateRoom() {
+async function handleCreateRoom() {
+  await loadTurnServers();
   if (state !== STATE.IDLE) return;
   var btn = $('#createBtn');
   btn.disabled = true;
@@ -1563,7 +2098,8 @@ function handleCreateRoom() {
   });
 }
 
-function handleJoinRoom() {
+async function handleJoinRoom() {
+  await loadTurnServers();
   var code = sanitizeRoomCode($('#joinCode').value || '');
   if (!code || code.length < 4) { setStatus('Room code daalo', 'error'); return; }
   if (state !== STATE.IDLE) return;
@@ -1819,8 +2355,10 @@ function goToAnnotationPlatform() {
     ts: Date.now(),
     lang: lang,
     room: roomCode || '',
+    convId: peerDriveConvId || conversationIdFor(),
     spk1: { name: wavFileName(), blob: wavBlob, speaker: me },
-    spk2: peerWavBlob ? { name: peerWavName, blob: peerWavBlob, speaker: peerWavSpeaker } : null
+    spk2: peerWavBlob ? { name: peerWavName, blob: peerWavBlob, speaker: peerWavSpeaker } : null,
+    spk2FileId: peerDriveFileId || ''
   };
 
   handoffWrite(rec).then(function() {
@@ -1839,7 +2377,7 @@ function updateHandoffButton() {
   var btn = $('#uploadToAnnotateBtn');
   if (!btn) return;
   btn.disabled = false;
-  btn.innerHTML = peerWavBlob
+  btn.innerHTML = (peerWavBlob || peerDriveFileId)
     ? '\uD83D\uDCE4 Dono Files Annotation Platform Pe Bhejo'
     : '\uD83D\uDCE4 Meri File Annotation Platform Pe Bhejo';
 }
@@ -1866,11 +2404,12 @@ function handleEndCall() {
 }
 
 function handleReRecord() {
+  ddu = null; peerDriveFileId = ''; peerDriveConvId = '';
   stopRefCapture();
   refEnv = [];
   bleedResult = null;
   ftReset();
-  peerWavBlob = null; peerWavName = ''; peerWavSpeaker = '';
+  peerWavBlob = null; peerWavName = ''; peerWavSpeaker = ''; peerWavVerified = false;
   wavBlob = null;
   recordedChunks = [];
   recordedSamplesCache = null;
@@ -2099,6 +2638,7 @@ function init() {
   $('#reRecordBtn').onclick = handleReRecord;
   $('#endCallBtn').onclick = handleEndCall;
   $('#hpCheckBtn').onclick = function() { runHeadphoneCheck(); };
+  $('#netCheckBtn').onclick = function() { runNetworkCheck(); };
   $('#ftSendBtn').onclick = function() {
     this.disabled = true;
     offerFileToPeer();
@@ -2111,6 +2651,7 @@ function init() {
 }
 
 document.addEventListener('DOMContentLoaded', init);
+unlockAudioOnGesture();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(function(){});

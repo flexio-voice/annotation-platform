@@ -1052,6 +1052,16 @@
         </button>
       </div>
 
+      <!-- NETWORK CHECK -->
+      <div class="card">
+        <div class="card-title">📶 Network Check</div>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">
+          Call banegi ya nahi, ye pehle hi pata kar lo — baad mein 3 minute barbaad karne se behtar hai.
+        </p>
+        <button id="netCheckBtn" class="btn btn-outline">📶 Network Check Karo</button>
+        <div id="netCheckResult" style="display:none; font-size:13px; margin-top:10px; line-height:1.55;"></div>
+      </div>
+
       <!-- HOW IT WORKS -->
       <div class="instructions">
         <h4>Kaise kaam karta hai?</h4>
@@ -1124,7 +1134,7 @@
       <div class="call-status">
         <div class="call-avatar">📞</div>
         <h3>Connected!</h3>
-        <p>Room <strong id="callRoomCode"></strong></p>
+        <p>Room <strong id="callRoomCode"></strong> <span id="connPath" style="display:none; color:var(--text2); font-size:12px;"></span></p>
       </div>
 
       <div class="card">
@@ -1237,6 +1247,7 @@
           <div class="level-label"><span id="ftPhase">Bhej raha hu</span><span id="ftPct">0%</span></div>
           <div class="level-track"><div id="ftBar" class="level-bar" style="background:linear-gradient(90deg,var(--accent),var(--cyan));"></div></div>
         </div>
+        <div id="ftRelayWarn" style="display:none; font-size:12.5px; line-height:1.55; color:var(--yellow); background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25); border-radius:var(--radius-sm); padding:10px 12px; margin-top:10px;"></div>
         <div id="ftMsg" style="font-size:13px; margin-top:10px;"></div>
         <button id="ftSendBtn" class="btn btn-primary" style="margin-top:12px; display:none;">📨 Apni File Host Ko Bhejo</button>
         <div id="peerFileBox" style="display:none; margin-top:12px;"></div>
@@ -1256,6 +1267,7 @@
   </div>
 
   <!-- PeerJS — vendored locally (no CDN, no supply-chain risk) -->
+  <script src="config.js"></script>
   <script src="peerjs.min.js"></script>
 
 
