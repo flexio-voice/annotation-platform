@@ -611,7 +611,7 @@ function updateRecButtonWarning() {
   if (!warn) return;
   if (hpResult && hpResult.heard) {
     warn.style.display = 'block';
-    warn.textContent = '\u26A0 You are on loudspeaker \u2014 the other person's voice will leak into your file and the recording may be rejected.';
+    warn.textContent = '\u26A0 You are on loudspeaker \u2014 the other person\'s voice will leak into your file and the recording may be rejected.';
   } else {
     warn.style.display = 'none';
   }
@@ -1636,7 +1636,7 @@ function onFileOffer(msg) {
       speaker: sanitizeInput(msg.speaker || 'spk2'),
       lang: sanitizeInput(msg.lang || ''), received: 0, parts: []
     };
-    setFtStatus('Receiving the other speaker's file...', 'info');
+    setFtStatus('Receiving the other speaker\'s file...', 'info');
     setFtProgress(0, 'Receiving');
     sendData({ type: 'file-accept' });
   });
@@ -1687,8 +1687,8 @@ function onFileDone(msg) {
     sendData({ type: 'file-ack' });
     setFtProgress(1, 'Received');
     setFtStatus(peerWavVerified
-      ? '\u2713 Both speakers' files are with you \u2014 SHA-256 verified, byte-for-byte match'
-      : '\u2713 Both speakers' files are with you', 'success');
+      ? '\u2713 Both speakers\' files are with you \u2014 SHA-256 verified, byte-for-byte match'
+      : '\u2713 Both speakers\' files are with you', 'success');
     renderPeerFileBox();
     updateHandoffButton();
   });
@@ -1868,7 +1868,7 @@ function onUploadDone(msg) {
   peerDriveFileId = msg.fileId;
   peerDriveConvId = String(msg.convId || peerDriveConvId || '');
   setFtProgress(1, 'Drive upload');
-  setFtStatus('\u2713 Other speaker's file has been uploaded to Drive \u2014 no peer transfer needed', 'success');
+  setFtStatus('\u2713 Other speaker\'s file has been uploaded to Drive \u2014 no peer transfer needed', 'success');
   renderPeerFileBox();
   updateHandoffButton();
 }
@@ -1903,7 +1903,7 @@ function renderPeerFileBox() {
       '<div class="info-row"><span>Speaker 2</span><span style="color:var(--green)">Uploaded to Drive \u2713</span></div>' +
       '<div class="info-row"><span>Conversation ID</span><span>' + (peerDriveConvId || '-') + '</span></div>';
     var h2 = $('#ftHint');
-    if (h2) h2.textContent = 'Speaker 2's file went directly to Drive \u2014 no relay data used. Now press "Send to Annotation Platform".';
+    if (h2) h2.textContent = 'Speaker 2\'s file went directly to Drive \u2014 no relay data used. Now press "Send to Annotation Platform".';
     return;
   }
   if (!peerWavBlob) return;
