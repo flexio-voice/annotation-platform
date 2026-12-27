@@ -1277,6 +1277,7 @@ var WORKLET_CODE = 'class R extends AudioWorkletProcessor{process(i){const d=i[0
 function startRecording(stream) {
   recordedChunks = [];
   totalSamplesRecorded = 0;
+  dropWarned = false;
 
   audioCtx = makeAudioCtx({ sampleRate: SAMPLE_RATE });
 
@@ -1412,8 +1413,23 @@ function encodeWAV24Async(samples, sampleRate, onProgress) {
 function startTimer() { updateTimer(); timerInterval = setInterval(updateTimer, 100); }
 function stopTimer() { if (timerInterval) { clearInterval(timerInterval); timerInterval = null; } }
 
+/* The clock shows what is actually in the file, not wall time. On a busy
+   device audio can be dropped; a wall clock would then turn green at 3:00
+   while the file is still short, and the take would fail its duration
+   check after the speakers had already hung up. */
+let dropWarned = false;
+function recordedSeconds() {
+  var sr = (audioCtx && audioCtx.sampleRate) || SAMPLE_RATE;
+  return totalSamplesRecorded / sr;
+}
+
 function updateTimer() {
-  var elapsed = (Date.now() - recordingStartTime) / 1000;
+  var elapsed = recordedSeconds();
+  var wall = (Date.now() - recordingStartTime) / 1000;
+  if (isRecording && !dropWarned && wall - elapsed > 4) {
+    dropWarned = true;
+    setStatus('\u26A0 This device is dropping audio \u2014 keep this screen open and close other apps', 'warning');
+  }
   var min = Math.floor(elapsed / 60);
   var sec = Math.floor(elapsed % 60);
   var ms = Math.floor((elapsed % 1) * 10);
@@ -1516,16 +1532,19 @@ function analyzeRecording(samples, sampleRate) {
   }
 
   if (peakDb > -3) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 clipping risk!' });
-  else if (peakDb < -30) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 bahut dhimi' });
+  else if (peakDb < -30) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 too quiet' });
   else checks.push({ pass: true, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2713' });
 
   checks.push(clipPct > 0.1
     ? { pass: false, label: 'Clipping', detail: clipPct.toFixed(2) + '% clipped' }
     : { pass: true, label: 'Clipping', detail: 'No clipping \u2713' });
 
-  checks.push(silencePct > 40
-    ? { pass: false, label: 'Silence', detail: silencePct.toFixed(0) + '% silent' }
-    : { pass: true, label: 'Silence', detail: silencePct.toFixed(0) + '% silence \u2014 natural \u2713' });
+  /* Each file holds ONE speaker, who is quiet while the other talks, so
+     40\u201360% silence is a normal conversation. Only flag the case where
+     this speaker barely spoke at all. */
+  checks.push(silencePct > 75
+    ? { pass: false, label: 'Silence', detail: silencePct.toFixed(0) + '% silent \u2014 this speaker barely spoke' }
+    : { pass: true, label: 'Silence', detail: silencePct.toFixed(0) + '% silence \u2014 normal for a conversation \u2713' });
 
   return { duration: duration, peakDb: peakDb, clipPct: clipPct, silencePct: silencePct, checks: checks, allPass: checks.every(function(c){return c.pass}) };
 }
@@ -2266,7 +2285,7 @@ async function handleCreateRoom(resumeCode) {
       setState(STATE.WAITING);
       showScreen('waitingScreen');
       $('#roomCodeDisplay').textContent = roomCode;
-      setStatus('Mic ready \u2014 speaker 2 ka wait', 'info');
+      setStatus('Mic ready \u2014 waiting for Speaker 2', 'info');
 
       peer.on('connection', function(c) { setupConn(c); });
       peer.on('call', function(call) { call.answer(localStream); setupMediaConn(call); });
@@ -2382,7 +2401,10 @@ function onCallConnected() {
     $('#guestWaitMsg').style.display = 'none';
   } else {
     $('#recBtn').style.display = 'none';
-    $('#guestWaitMsg').style.display = '';
+    /* 'block', not '': the stylesheet hides .guest-wait-msg by default, so
+       clearing the inline style left Speaker 2 with no Record button and no
+       word on why. */
+    $('#guestWaitMsg').style.display = 'block';
   }
 
   // Start network quality monitoring
@@ -2878,8 +2900,8 @@ function updateHandoffButton() {
   if (!btn) return;
   btn.disabled = false;
   btn.innerHTML = (peerWavBlob || peerDriveFileId)
-    ? '\uD83D\uDCE4 Dono Files Annotation Platform Pe Bhejo'
-    : '\uD83D\uDCE4 Meri File Annotation Platform Pe Bhejo';
+    ? '\uD83D\uDCE4 Send Both Files to Annotation Platform'
+    : '\uD83D\uDCE4 Send My File to Annotation Platform';
 }
 
 /* ====== RE-RECORD ====== */
