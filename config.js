@@ -6,29 +6,31 @@ const API_URL = "https://script.google.com/macros/s/AKfycbyhSBACXLv6FBeaAIb1KI09
    ------------------------------------------------------------
    STUN sirf tab kaam karta hai jab dono taraf ka NAT seedha
    connection banne de. Indian mobile carriers aksar symmetric
-   NAT use karte hain, jahan STUN kaafi nahi hota aur call
-   connect hi nahi hoti. Us case mein TURN server traffic ko
-   relay karta hai.
+   NAT use karte hain, jahan call connect hi nahi hoti. Tab TURN
+   server traffic relay karta hai.
 
-   Do mein se koi ek bhar do. Dono khaali chhodoge to app sirf
-   STUN se chalegi — WiFi pe aksar theek, mobile data pe aksar
-   nahi, aur network check screen pe saaf warning dikhayegi.
+   YAHAN KOI KEY MAT DAALNA. Ye file public GitHub Pages se serve
+   hoti hai — jo bhi yahan likhoge wo sabko dikhega aur koi bhi
+   tumhara quota kharch kar sakta hai.
 
-   TARIKA 1 (aasan) — Metered ka free account, 20 GB/month:
-     1. metered.ca pe free signup karo (card nahi lagta)
-     2. Dashboard se apna subdomain aur API key copy karo
-     3. Neeche TURN_CREDENTIALS_URL mein paste karo
-   App har call se pehle fresh credentials khud le legi.
+   Key Apps Script mein rakhni hai, jahan wo private rehti hai:
+     Apps Script kholo > Project Settings > Script Properties
+     cfTurnKeyId      = Cloudflare Realtime TURN ka Key ID
+     cfTurnApiToken   = uska API token
+   App har session mein backend se 2-ghante wali credentials
+   khud le legi.
+
+   Cloudflare Realtime TURN: 1,000 GB/month free (Metered se 50x
+   zyada). Metered use karna ho to Script Property
+   meteredTurnUrl mein uski URL daal dena.
    ============================================================ */
-const TURN_CREDENTIALS_URL = "";
-// Example:
-// const TURN_CREDENTIALS_URL = "https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_API_KEY";
 
-/* TARIKA 2 — apna khud ka TURN server (coturn) ya fixed credentials.
-   Ek ya zyada entries daal sakte ho. Port 443 TCP/TLS wali entry
-   zaroor rakhna — wo sakht firewall ke peeche bhi nikal jaati hai. */
+/* Sirf tab bharo jab backend use na kar rahe ho. Yaad rakhna — ye
+   public hai, isme koi secret key mat daalna. */
+const TURN_CREDENTIALS_URL = "";
+
+/* Apna khud ka TURN server (coturn) ho to yahan daal sakte ho. */
 const TURN_SERVERS = [
   // { urls: "turn:your-turn-host:3478",               username: "user", credential: "pass" },
-  // { urls: "turn:your-turn-host:443?transport=tcp",  username: "user", credential: "pass" },
   // { urls: "turns:your-turn-host:443?transport=tcp", username: "user", credential: "pass" }
 ];

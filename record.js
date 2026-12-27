@@ -82,6 +82,7 @@ const MAX_DURATION = 360;
 const SAFETY_MAX = 390;
 
 const ICE_SERVERS = Object.freeze([
+  Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),   // free and unlimited, no account
   Object.freeze({ urls: 'stun:stun.l.google.com:19302' }),
   Object.freeze({ urls: 'stun:stun1.l.google.com:19302' }),
   Object.freeze({ urls: 'stun:stun2.l.google.com:19302' }),
@@ -142,9 +143,14 @@ async function loadTurnServers() {
     }
   } catch(e) {}
 
-  /* provider URL — fresh credentials, cached for this tab */
+  /* Backend-minted credentials. The long-term key lives in Apps
+     Script, never in this page, so a public GitHub Pages deploy
+     cannot leak it. Short-lived creds are cached for this tab. */
   try {
-    if (typeof TURN_CREDENTIALS_URL !== 'undefined' && TURN_CREDENTIALS_URL) {
+    var credUrl = '';
+    if (typeof TURN_CREDENTIALS_URL !== 'undefined' && TURN_CREDENTIALS_URL) credUrl = TURN_CREDENTIALS_URL;
+    else if (apiUrl()) credUrl = 'BACKEND';
+    if (credUrl) {
       var cached = null;
       try { cached = JSON.parse(sessionStorage.getItem('vc_turn') || 'null'); } catch(e) {}
       if (cached && cached.exp > Date.now() && Array.isArray(cached.list) && cached.list.length) {
@@ -152,8 +158,12 @@ async function loadTurnServers() {
         turnSource = 'url';
       } else {
         var ctrl = new AbortController();
-        var to = setTimeout(function(){ ctrl.abort(); }, 6000);
-        var res = await fetch(TURN_CREDENTIALS_URL, { signal: ctrl.signal });
+        var to = setTimeout(function(){ ctrl.abort(); }, 8000);
+        var res = (credUrl === 'BACKEND')
+          ? await fetch(apiUrl(), { method: 'POST', signal: ctrl.signal,
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({ action: 'turnCreds' }) })
+          : await fetch(credUrl, { signal: ctrl.signal });
         clearTimeout(to);
         var data = await res.json();
         var arr = Array.isArray(data) ? data : (data && data.iceServers) ? data.iceServers : [];

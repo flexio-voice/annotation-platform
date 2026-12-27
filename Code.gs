@@ -102,6 +102,7 @@ function doPost(e) {
     if (action === 'login')        return out_(login_(b));
     if (action === 'getRules')     return out_({ ok: true, rules: rules_() });
     if (action === 'chunk')        return out_(chunk_(b));
+    if (action === 'turnCreds')    return out_(turnCreds_());
 
     // Admin actions
     if (action === 'setRules')     return out_(setRules_(b));
@@ -353,6 +354,69 @@ function chunk_(b) {
     return { ok: true, fileId: fileId, url: 'https://drive.google.com/file/d/' + fileId + '/view' };
   }
   return { ok: false, retry: true, error: 'Drive error ' + code };
+}
+
+/* ====== TURN credentials ======================================
+   Both speakers need a relay, and the guest has no account, so this
+   action cannot require one. What it must never do is hand out the
+   long-term secret: that stays in Script Properties and only short
+   lived credentials reach the browser. Without this the key would
+   have to sit in config.js, which is served publicly from GitHub
+   Pages, where anyone could lift it and spend the allowance.
+
+   Set ONE of these in Apps Script under
+   Project Settings > Script Properties:
+
+     cfTurnKeyId  +  cfTurnApiToken     (Cloudflare Realtime TURN)
+     meteredTurnUrl                     (Metered credentials URL)
+
+   Nothing set = no relay, and the app says so on its network check.
+   ============================================================== */
+function turnCreds_() {
+  const cached = cache_().get('turnCreds');
+  if (cached) return JSON.parse(cached);
+
+  const p = prop_();
+  const keyId = p.getProperty('cfTurnKeyId');
+  const token = p.getProperty('cfTurnApiToken');
+  const metered = p.getProperty('meteredTurnUrl');
+
+  let result = { ok: true, iceServers: [] };
+
+  try {
+    if (keyId && token) {
+      const res = UrlFetchApp.fetch(
+        'https://rtc.live.cloudflare.com/v1/turn/keys/' + keyId + '/credentials/generate-ice-servers',
+        { method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+          headers: { Authorization: 'Bearer ' + token },
+          payload: JSON.stringify({ ttl: 7200 }) });        // 2 hours, then it is useless
+      if (res.getResponseCode() === 201 || res.getResponseCode() === 200) {
+        const body = JSON.parse(res.getContentText());
+        if (body && body.iceServers) {
+          result.iceServers = [].concat(body.iceServers);
+        }
+      } else {
+        result.error = 'Cloudflare TURN ' + res.getResponseCode();
+      }
+    } else if (metered) {
+      const res = UrlFetchApp.fetch(metered, { muteHttpExceptions: true });
+      if (res.getResponseCode() === 200) {
+        const body = JSON.parse(res.getContentText());
+        result.iceServers = Array.isArray(body) ? body : (body.iceServers || []);
+      } else {
+        result.error = 'Metered TURN ' + res.getResponseCode();
+      }
+    }
+  } catch (e) {
+    result.error = String(e);
+  }
+
+  /* Cache for an hour so a busy day does not hammer the provider, well
+     inside the 2 hour lifetime of what we hand out. */
+  if (result.iceServers.length) {
+    cache_().put('turnCreds', JSON.stringify(result), 3600);
+  }
+  return result;
 }
 
 /* ====== Save conversation ====== */
