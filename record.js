@@ -103,7 +103,9 @@ const ICE_SERVERS = Object.freeze([
    with a mysterious timeout.
    ============================================================ */
 let turnServers = [];          // resolved at runtime
-let turnReady = false;         // a fetch has been attempted
+let turnReady = false;         // a fetch has finished with a usable answer
+let turnFetchFailed = false;   // the round trip itself broke (offline, abort, bad JSON)
+const TURN_WAIT_MS = 1200;     // the most a Create/Join click ever waits on TURN
 let turnSource = 'none';       // 'url' | 'static' | 'none'
 
 function haveTurn() { return turnServers.length > 0; }
@@ -117,7 +119,19 @@ function iceServers(relayOnly) {
 function peerConfig(relayOnly) {
   var cfg = { iceServers: iceServers(relayOnly) };
   if (relayOnly) cfg.iceTransportPolicy = 'relay';
-  return { config: cfg, debug: 0 };
+  var out = { config: cfg, debug: 0 };
+  /* With nothing set, PeerJS uses its free shared cloud, which the whole
+     internet shares and which throttles when many rooms open at once.
+     Point PEER_SERVER at your own PeerServer to lift that ceiling. */
+  try {
+    if (typeof PEER_SERVER !== 'undefined' && PEER_SERVER && PEER_SERVER.host) {
+      out.host = PEER_SERVER.host;
+      out.port = PEER_SERVER.port || 443;
+      out.path = PEER_SERVER.path || '/';
+      out.secure = PEER_SERVER.secure !== false;
+    }
+  } catch(e) {}
+  return out;
 }
 
 function normaliseTurnEntry(e) {
@@ -127,9 +141,31 @@ function normaliseTurnEntry(e) {
   return { urls: urls, username: e.username || '', credential: e.credential || '' };
 }
 
+/* TURN is a fallback; it is never needed to START a call, so it must not sit
+   on the critical path. It is prefetched at page load, and a Create/Join click
+   waits only a moment for it. If the backend is slow — Apps Script queues hard
+   when many people hit it at once — the call proceeds on STUN and TURN is
+   picked up later by the relay retry. */
+let turnPromise = null;
+
+function startTurnPrefetch() {
+  if (!turnPromise) turnPromise = loadTurnServers().catch(function() { return []; });
+  return turnPromise;
+}
+
+function turnReadyWithin(ms) {
+  startTurnPrefetch();
+  return new Promise(function(resolve) {
+    var done = false;
+    var t = setTimeout(function() { if (!done) { done = true; resolve(false); } }, ms);
+    turnPromise.then(function() {
+      if (!done) { done = true; clearTimeout(t); resolve(true); }
+    });
+  });
+}
+
 async function loadTurnServers() {
   if (turnReady) return turnServers;
-  turnReady = true;
   turnServers = [];
 
   /* static entries first — they need no network round trip */
@@ -175,9 +211,17 @@ async function loadTurnServers() {
         }
       }
     }
-  } catch(e) { /* offline or bad key — fall through to STUN-only */ }
+  } catch(e) { turnFetchFailed = true; /* offline or bad key — STUN only for now */ }
 
   if (!turnServers.length) turnSource = 'none';
+  /* Only latch when there is something to show for it, or when there was
+     nothing to fetch. A failed round trip used to latch TURN as "ready" but
+     empty, which silently left mobile-data pairs with no relay all session. */
+  /* A clean answer settles it, even an empty one — some deployments simply
+     have no TURN. Only a broken round trip stays unsettled, so that a later
+     attempt can retry instead of leaving mobile-data pairs relay-less. */
+  if (!turnFetchFailed) turnReady = true;
+  else { turnPromise = null; turnFetchFailed = false; }
   return turnServers;
 }
 
@@ -284,6 +328,25 @@ function setState(newState) {
 /* ====== JOIN FAILURE — single reset path, safe to call twice ====== */
 let joinFailTimer = null;
 
+/* While this window is open the host is allowed to be briefly missing
+   (it is refreshing, or its socket is being reaped) and the guest keeps
+   knocking instead of giving up. */
+let guestRetry = { until: 0, timer: null };
+function guestRetryOpen() { return Date.now() < guestRetry.until; }
+function clearGuestRetry() {
+  guestRetry.until = 0;
+  if (guestRetry.timer) { clearTimeout(guestRetry.timer); guestRetry.timer = null; }
+}
+function scheduleGuestRetry() {
+  if (guestRetry.timer || !guestRetryOpen()) return;
+  setStatus('\u23F3 Host is coming back \u2014 reconnecting...', 'warning');
+  guestRetry.timer = setTimeout(function() {
+    guestRetry.timer = null;
+    if (!peer || peer.destroyed || !guestRetryOpen()) return;
+    try { connectToHost(); } catch(e) {}
+  }, 2500);
+}
+
 function failJoin(msg) {
   if (state !== STATE.CONNECTING || myRole !== 'guest') return;
   if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
@@ -300,10 +363,70 @@ function failJoin(msg) {
   showScreen('homeScreen');
 }
 
+/* ====== SESSION RESUME ======
+   A page refresh used to kill the room outright: the host landed back on
+   the home screen with no memory of its code, pressing Create Room minted
+   a brand new one, and the guest holding the old code got "Room not found".
+   The live room is therefore recorded in sessionStorage (per tab, gone when
+   the tab closes) so a reload can walk straight back into it. */
+const SESSION_KEY = 'vc_session';
+const SESSION_MAX_AGE = 15 * 60 * 1000;
+const RECLAIM_WINDOW = 60000;   // the public PeerJS cloud can be slow to reap a dead socket
+const GUEST_RETRY_WINDOW = 45000;
+
+let resumedSession = false;
+
+function sessionSave() {
+  if (!roomCode || !myRole) return;
+  /* fullCleanup() stops the recorder, which flips isRecording and would
+     otherwise write the session straight back after it was cleared. */
+  if (!peer || peer.destroyed) return;
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+      code: roomCode, role: myRole, rec: !!isRecording, ts: Date.now()
+    }));
+  } catch(e) {}
+}
+function sessionClear() { try { sessionStorage.removeItem(SESSION_KEY); } catch(e) {} }
+function sessionRead() {
+  try {
+    var v = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
+    if (!v || !v.code || !v.role) return null;
+    if (Date.now() - (v.ts || 0) > SESSION_MAX_AGE) { sessionClear(); return null; }
+    return v;
+  } catch(e) { return null; }
+}
+
+/* ====== SIGNALLING RECONNECT ====== */
+let sigRetry = { timer: null, n: 0 };
+let reclaimTries = 0;
+
+function clearSignalReconnect() {
+  if (sigRetry.timer) { clearTimeout(sigRetry.timer); sigRetry.timer = null; }
+  sigRetry.n = 0;
+}
+
+function scheduleSignalReconnect() {
+  if (sigRetry.timer) return;
+  if (!peer || peer.destroyed || state === STATE.IDLE) return;
+  var delay = Math.min(2000 * Math.pow(1.5, sigRetry.n), 15000);
+  sigRetry.n++;
+  if (sigRetry.n === 2 && state !== STATE.IDLE) {
+    setStatus('\u26A0 Signalling server unreachable \u2014 your call and recording are fine, reconnecting...', 'warning');
+  }
+  sigRetry.timer = setTimeout(function() {
+    sigRetry.timer = null;
+    if (!peer || peer.destroyed || state === STATE.IDLE) return;
+    if (!peer.disconnected) { clearSignalReconnect(); return; }
+    try { peer.reconnect(); } catch(e) {}
+    scheduleSignalReconnect();
+  }, delay);
+}
+
 /* ====== PEER SETUP WITH RETRY ====== */
 let forceRelay = false;      // set after a direct attempt fails
 
-function initPeer(id, attempt) {
+function initPeer(id, attempt, reclaimUntil) {
   attempt = attempt || 0;
   return new Promise(function(resolve, reject) {
     try {
@@ -317,7 +440,7 @@ function initPeer(id, attempt) {
         if (attempt < RECONNECT_ATTEMPTS) {
           var delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt);
           try { peer.destroy(); } catch(e) {}
-          setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
+          setTimeout(function() { initPeer(id, attempt + 1, reclaimUntil).then(resolve).catch(reject); }, delay);
         } else {
           reject(new Error('Could not connect to server — check your internet'));
         }
@@ -335,13 +458,26 @@ function initPeer(id, attempt) {
         settled = true;
         clearTimeout(timer);
         if (err.type === 'unavailable-id') {
+          /* Reclaiming our own code after a refresh: PeerServer has not yet
+             noticed the old socket died, so wait it out instead of failing. */
+          if (reclaimUntil && Date.now() < reclaimUntil) {
+            reclaimTries++;
+            if (reclaimTries === 4) {
+              setStatus('Reopening your room \u2014 the server is still letting go of the old connection...', 'warning');
+            }
+            try { peer.destroy(); } catch(e) {}
+            setTimeout(function() {
+              initPeer(id, attempt, reclaimUntil).then(resolve).catch(reject);
+            }, 1500);
+            return;
+          }
           reject(new Error('ROOM_TAKEN'));
         } else if (err.type === 'peer-unavailable') {
           reject(new Error('ROOM_NOT_FOUND'));
         } else if ((err.type === 'network' || err.type === 'server-error') && attempt < RECONNECT_ATTEMPTS) {
           var delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt);
           try { peer.destroy(); } catch(e) {}
-          setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
+          setTimeout(function() { initPeer(id, attempt + 1, reclaimUntil).then(resolve).catch(reject); }, delay);
         } else {
           reject(new Error('Connection error: ' + err.type));
         }
@@ -355,7 +491,8 @@ function initPeer(id, attempt) {
         if (!settled) return;
         var type = err && err.type;
         if (type === 'peer-unavailable') {
-          failJoin('Room not found \u2014 check the code');
+          if (guestRetryOpen()) scheduleGuestRetry();
+          else failJoin('Room not found \u2014 check the code');
         } else if (type === 'network' || type === 'server-error') {
           if (state === STATE.CONNECTING) failJoin('Could not connect to server \u2014 check your internet');
           else setStatus('\u26A0 Network problem \u2014 reconnecting', 'warning');
@@ -366,9 +503,20 @@ function initPeer(id, attempt) {
         }
       });
 
-      peer.on('disconnected', function() {
-        if (peer && !peer.destroyed && state !== STATE.IDLE) {
-          setTimeout(function() { try { peer.reconnect(); } catch(e) {} }, 2000);
+      /* The signalling server going away does NOT end a call — the audio is
+         peer to peer and keeps flowing. What is lost is the room's name on
+         that server, so nobody new could join and a refresh could not get
+         back in. Keep knocking until the id is registered again. */
+      peer.on('disconnected', function() { scheduleSignalReconnect(); });
+
+      /* A later 'open' means the socket came back. The handler above bails
+         once settled, so this one owns the reconnect case. */
+      peer.on('open', function() {
+        if (!settled) return;
+        var wasDown = sigRetry.n > 0;
+        clearSignalReconnect();
+        if (wasDown && state !== STATE.IDLE) {
+          setStatus('\u2713 Reconnected \u2014 the room is live again', 'success');
         }
       });
 
@@ -379,6 +527,7 @@ function initPeer(id, attempt) {
 }
 
 function destroyPeer() {
+  clearSignalReconnect();
   stopHeartbeat();
   stopNetStats();
   if (conn) { try { conn.close(); } catch(e) {} conn = null; }
@@ -1150,6 +1299,8 @@ function startRecording(stream) {
     }
 
     isRecording = true;
+    sessionSave();
+    takeStart();
     recordingStartTime = Date.now();
     startRefCapture();
     startTimer();
@@ -1182,6 +1333,8 @@ function startRecording(stream) {
 function stopRecording() {
   stopRefCapture();
   isRecording = false;
+  sessionSave();
+  takeStopPersist();
   stopTimer();
   if (workletNode) { try { workletNode.disconnect(); workletNode.port.close(); } catch(e) {} workletNode = null; }
   if (recorderFallback) { try { recorderFallback.disconnect(); } catch(e) {} recorderFallback = null; }
@@ -1350,7 +1503,7 @@ function analyzeRecording(samples, sampleRate) {
   if (hpResult) {
     checks.push(hpResult.heard
       ? { pass: false, label: 'Headphone Check', detail: 'Recorded on loudspeaker \u2014 bleed risk, listen to verify' }
-      : { pass: true,  label: 'Headphone Check', detail: 'Headphone par record hua \u2014 bleed safe' });
+      : { pass: true,  label: 'Headphone Check', detail: 'Recorded on headphones \u2014 no bleed risk' });
   } else {
     checks.push({ pass: true, label: 'Headphone Check', detail: 'Check was not run \u2014 listen to verify for bleed' });
   }
@@ -1899,7 +2052,7 @@ function renderPeerFileBox() {
   if (!peerWavBlob && peerDriveFileId) {
     el.style.display = 'block';
     el.innerHTML =
-      '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
+      '<div class="info-row"><span>Speaker 1 (you)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
       '<div class="info-row"><span>Speaker 2</span><span style="color:var(--green)">Uploaded to Drive \u2713</span></div>' +
       '<div class="info-row"><span>Conversation ID</span><span>' + (peerDriveConvId || '-') + '</span></div>';
     var h2 = $('#ftHint');
@@ -1909,7 +2062,7 @@ function renderPeerFileBox() {
   if (!peerWavBlob) return;
   el.style.display = 'block';
   el.innerHTML =
-    '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
+    '<div class="info-row"><span>Speaker 1 (you)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
     '<div class="info-row"><span>Speaker 2 (' + peerWavSpeaker + ')</span><span>' + (peerWavBlob.size/1048576).toFixed(1) + ' MB</span></div>' +
     (peerWavVerified ? '<div class="info-row"><span>Integrity</span><span style="color:var(--green)">SHA-256 verified \u2713</span></div>' : '');
   var note = $('#ftHint');
@@ -1988,6 +2141,11 @@ function setupTransferCard() {
 }
 
 function setupConn(c) {
+  /* A rejoin after the other side refreshed arrives as a brand new
+     connection. Drop the dead one first so its heartbeat and handlers
+     do not keep running alongside the live one. */
+  if (conn && conn !== c) { try { conn.close(); } catch(e) {} }
+  stopHeartbeat();
   conn = c;
   conn.on('open', function() {
     sendData({ type: 'ready', role: myRole });
@@ -1997,12 +2155,23 @@ function setupConn(c) {
   conn.on('data', handleDataMessage);
   conn.on('close', function() {
     stopHeartbeat();
-    if (isRecording) setStatus('\u26A0 Peer disconnect \u2014 recording continues', 'warning');
+    if (isRecording) {
+      setStatus('\u26A0 Peer disconnect \u2014 recording continues', 'warning');
+    } else if (state === STATE.CALL_ACTIVE) {
+      setStatus('\\u26A0 The other speaker left \\u2014 waiting for them to come back', 'warning');
+    }
+    /* The room is NOT torn down: the host keeps its code so a refreshed
+       guest can walk back in, and a guest keeps knocking at the host. */
+    if (myRole === 'guest' && state !== STATE.IDLE && !isRecording) {
+      guestRetry.until = Date.now() + GUEST_RETRY_WINDOW;
+      scheduleGuestRetry();
+    }
   });
   conn.on('error', function() {});
 }
 
 function setupMediaConn(call) {
+  if (mediaConn && mediaConn !== call) { try { mediaConn.close(); } catch(e) {} }
   mediaConn = call;
 
   // Monitor ICE connection state for resilience
@@ -2057,8 +2226,9 @@ function setupMediaConn(call) {
 }
 
 /* ====== MAIN FLOWS ====== */
-async function handleCreateRoom() {
-  await loadTurnServers();
+async function handleCreateRoom(resumeCode) {
+  resumeCode = typeof resumeCode === 'string' ? sanitizeRoomCode(resumeCode) : '';
+  await turnReadyWithin(TURN_WAIT_MS);
   if (state !== STATE.IDLE) return;
   var btn = $('#createBtn');
   btn.disabled = true;
@@ -2075,11 +2245,14 @@ async function handleCreateRoom() {
 
     function tryCreate() {
       if (attempt >= 3) throw new Error('Could not create room \u2014 please retry');
-      roomCode = generateRoomCode();
-      return initPeer(getRoomPeerId(roomCode)).then(function() {
+      roomCode = resumeCode || generateRoomCode();
+      return initPeer(getRoomPeerId(roomCode), 0,
+                      resumeCode ? Date.now() + RECLAIM_WINDOW : 0).then(function() {
         connected = true;
       }).catch(function(e) {
-        if (e.message === 'ROOM_TAKEN') {
+        /* A fresh room that collides just picks another code. A room we are
+           reclaiming must keep its code — initPeer already waited it out. */
+        if (e.message === 'ROOM_TAKEN' && !resumeCode) {
           attempt++;
           return tryCreate();
         }
@@ -2089,6 +2262,7 @@ async function handleCreateRoom() {
 
     return tryCreate().then(function() {
       myRole = 'host';
+      sessionSave();
       setState(STATE.WAITING);
       showScreen('waitingScreen');
       $('#roomCodeDisplay').textContent = roomCode;
@@ -2105,13 +2279,48 @@ async function handleCreateRoom() {
     stopMeter();
     if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
     destroyPeer();
+    if (resumedSession) {
+      /* Losing the code here is the whole failure this resume exists to
+         prevent, so keep it on screen and let them try again rather than
+         dropping them on the home screen with nothing. */
+      resumedSession = false;
+      showScreen('homeScreen');
+      var jc1 = $('#joinCode'); if (jc1) jc1.value = roomCode || '';
+      setStatus('Could not reopen room ' + (roomCode || '') +
+                ' \u2014 wait a few seconds and press Join, or create a new room', 'error');
+    } else {
+      sessionClear();
+    }
   });
 }
 
-async function handleJoinRoom() {
-  await loadTurnServers();
-  var code = sanitizeRoomCode($('#joinCode').value || '');
-  if (!code || code.length < 4) { setStatus('Room code daalo', 'error'); return; }
+/* Dial the host. Split out of handleJoinRoom so a reconnect after the host
+   refreshed can reuse it without rebuilding the whole join flow. */
+function connectToHost() {
+  if (!peer || peer.destroyed || !localStream) return;
+  var c = peer.connect(getRoomPeerId(roomCode), { reliable: true });
+  setupConn(c);
+  c.on('open', function() {
+    clearGuestRetry();
+    if (state !== STATE.CALL_ACTIVE && state !== STATE.RECORDING) {
+      showScreen('waitingScreen');
+      var rcd = $('#roomCodeDisplay'); if (rcd) rcd.textContent = roomCode;
+      setStatus('Connected \u2014 calling...', 'info');
+    }
+    setTimeout(function() {
+      try {
+        var call = peer.call(getRoomPeerId(roomCode), localStream);
+        setupMediaConn(call);
+      } catch(e) { setStatus('Call failed: ' + e.message, 'error'); }
+    }, 500);
+  });
+}
+
+async function handleJoinRoom(resumeCode) {
+  resumeCode = typeof resumeCode === 'string' ? sanitizeRoomCode(resumeCode) : '';
+  await turnReadyWithin(TURN_WAIT_MS);
+  var code = resumeCode || sanitizeRoomCode($('#joinCode').value || '');
+  if (!code || code.length < 4) { setStatus('Enter the room code', 'error'); return; }
   if (state !== STATE.IDLE) return;
 
   var btn = $('#joinBtn');
@@ -2126,29 +2335,20 @@ async function handleJoinRoom() {
 
     roomCode = code;
     myRole = 'guest';
+    sessionSave();
+    /* A typo must still fail fast, so only a resume opens the patience
+       window where a missing host means "refreshing", not "wrong code". */
+    guestRetry.until = resumeCode ? Date.now() + GUEST_RETRY_WINDOW : 0;
     var myId = 'vc2-g-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
     return initPeer(myId).then(function() {
-      var c = peer.connect(getRoomPeerId(roomCode), { reliable: true });
-      setupConn(c);
-
-      c.on('open', function() {
-        showScreen('waitingScreen');
-        $('#roomCodeDisplay').textContent = roomCode;
-        setStatus('Connected \u2014 calling...', 'info');
-        setTimeout(function() {
-          try {
-            var call = peer.call(getRoomPeerId(roomCode), localStream);
-            setupMediaConn(call);
-          } catch(e) { setStatus('Call fail: ' + e.message, 'error'); }
-        }, 500);
-      });
+      connectToHost();
 
       // Backstop for slow networks — fast-fail above covers the usual case
       if (joinFailTimer) clearTimeout(joinFailTimer);
       joinFailTimer = setTimeout(function() {
         joinFailTimer = null;
         failJoin('Room not found \u2014 check the code');
-      }, 20000);
+      }, resumeCode ? GUEST_RETRY_WINDOW + 8000 : 20000);
     });
   }).catch(function(e) {
     setStatus(e.message === 'ROOM_NOT_FOUND' ? 'Room not found \u2014 check the code' : e.message, 'error');
@@ -2158,6 +2358,8 @@ async function handleJoinRoom() {
     stopMeter();
     if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
     destroyPeer();
+    sessionClear();
+    if (resumedSession) { resumedSession = false; showScreen('homeScreen'); }
   });
 }
 
@@ -2167,6 +2369,8 @@ function onCallConnected() {
   var hpBox = $('#hpResult'); if (hpBox) hpBox.style.display = 'none';
   updateRecButtonWarning();
   if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
+  clearGuestRetry();
+  sessionSave();
   setState(STATE.CALL_ACTIVE);
   showScreen('callScreen');
   setStatus('Connected \u2014 start talking!', 'success');
@@ -2322,6 +2526,8 @@ function downloadWAV() {
 const HANDOFF_DB = 'vc_handoff';
 const HANDOFF_STORE = 'files';
 const HANDOFF_KEY = 'pending';
+const TAKE_DB = 'vc_takes';      // its own database: app.js opens vc_handoff at v1
+const TAKE_STORE = 'takes';
 
 function handoffOpenDB() {
   return new Promise(function(resolve, reject) {
@@ -2344,6 +2550,290 @@ function handoffWrite(record) {
       tx.onerror = function() { db.close(); reject(tx.error || new Error('IndexedDB write fail')); };
     });
   });
+}
+
+/* ============================================================
+   CRASH-SAFE RECORDING
+
+   The take used to live only in memory as Float32 chunks and was
+   encoded when Stop was pressed, so a reload, a tab crash or the
+   phone killing the page threw the whole conversation away.
+
+   While recording, the 24-bit payload is now mirrored to IndexedDB
+   every few seconds. The bytes written are exactly the bytes the WAV
+   would have carried, so a recovered file is identical to one that
+   was never interrupted — header plus the stored blocks, nothing
+   re-encoded. The in-memory path is untouched, so a normal Stop is
+   as fast as it was.
+   ============================================================ */
+
+const TAKE_FLUSH_MS = 3000;       // worst case lost to a crash
+const TAKE_MAX_BYTES = 200 * 1024 * 1024;   // ~23 min of 24-bit 48k mono
+const TAKE_MAX_AGE = 24 * 60 * 60 * 1000;
+const TAKE_SLICE = 100000;        // samples converted per tick
+
+let takeId = '';
+let takeSeq = 0;
+let takeFlushIdx = 0;
+let takeFlushTimer = null;
+let takePersistOk = true;
+let takeBytes = 0;
+let recoveredTake = null;
+
+function takeOpenDB() {
+  return new Promise(function(resolve, reject) {
+    var req = indexedDB.open(TAKE_DB, 1);
+    req.onupgradeneeded = function() {
+      var db = req.result;
+      if (!db.objectStoreNames.contains(TAKE_STORE)) db.createObjectStore(TAKE_STORE, { keyPath: 'k' });
+    };
+    req.onsuccess = function() { resolve(req.result); };
+    req.onerror = function() { reject(req.error || new Error('takes DB open fail')); };
+  });
+}
+
+function takeDb(mode, fn) {
+  return takeOpenDB().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(TAKE_STORE, mode);
+      var out = fn(tx.objectStore(TAKE_STORE));
+      tx.oncomplete = function() { db.close(); resolve(out && out.result !== undefined ? out.result : out); };
+      tx.onerror = function() { db.close(); reject(tx.error || new Error('take tx fail')); };
+      tx.onabort = function() { db.close(); reject(tx.error || new Error('take tx abort')); };
+    });
+  });
+}
+
+/* Float32 -> packed 24-bit, sliced so the audio thread is never starved.
+   Identical arithmetic to encodeWAV24Async, so the bytes match exactly. */
+function pcm24FromChunks(chunks) {
+  return new Promise(function(resolve) {
+    var n = 0, i;
+    for (i = 0; i < chunks.length; i++) n += chunks[i].length;
+    var out = new Uint8Array(n * 3);
+    var ci = 0, cj = 0, off = 0;
+    function tick() {
+      var budget = TAKE_SLICE;
+      while (budget > 0 && ci < chunks.length) {
+        var c = chunks[ci];
+        while (budget > 0 && cj < c.length) {
+          var v = c[cj++];
+          if (v > 1) v = 1; else if (v < -1) v = -1;
+          var val = v < 0 ? v * 8388608 : v * 8388607;
+          val = (val + 0.5) | 0;
+          out[off++] = val & 0xFF;
+          out[off++] = (val >> 8) & 0xFF;
+          out[off++] = (val >> 16) & 0xFF;
+          budget--;
+        }
+        if (cj >= c.length) { ci++; cj = 0; }
+      }
+      if (ci < chunks.length) setTimeout(tick, 0); else resolve(out);
+    }
+    tick();
+  });
+}
+
+function floatFromPcm24(bytes) {
+  var n = (bytes.length / 3) | 0;
+  var out = new Float32Array(n);
+  for (var i = 0, o = 0; i < n; i++, o += 3) {
+    var v = bytes[o] | (bytes[o + 1] << 8) | (bytes[o + 2] << 16);
+    if (v & 0x800000) v |= ~0xFFFFFF;          // sign-extend 24 -> 32
+    out[i] = v < 0 ? v / 8388608 : v / 8388607;
+  }
+  return out;
+}
+
+function wavFromPcm24(bytes, sampleRate) {
+  var dataSize = bytes.length;
+  var header = new ArrayBuffer(44);
+  var view = new DataView(header);
+  writeStr(view, 0, 'RIFF');  view.setUint32(4, 36 + dataSize, true);
+  writeStr(view, 8, 'WAVE');  writeStr(view, 12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 3, true);
+  view.setUint16(32, 3, true); view.setUint16(34, 24, true);
+  writeStr(view, 36, 'data'); view.setUint32(40, dataSize, true);
+  return new Blob([header, bytes], { type: 'audio/wav' });
+}
+
+function takeStart() {
+  var prev = takeId;
+  if (prev) takeDiscard(prev);
+  takeId = 'tk-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+  takeSeq = 0; takeFlushIdx = 0; takePersistOk = true; takeBytes = 0;
+  var meta = {
+    k: takeId + '|meta', take: takeId, meta: true, ts: Date.now(),
+    rate: SAMPLE_RATE, role: myRole, room: roomCode,
+    speaker: localStorage.getItem('vc_speakerName') || ''
+  };
+  takePurgeOld().catch(function(){}).then(function() {
+    return takeDb('readwrite', function(st) { st.put(meta); });
+  }).catch(function() { takePersistOk = false; });
+  if (takeFlushTimer) clearInterval(takeFlushTimer);
+  takeFlushTimer = setInterval(function() { takeFlush(); }, TAKE_FLUSH_MS);
+}
+
+/* Captures the chunk references synchronously, so processRecording()
+   clearing recordedChunks a moment later cannot race the write. */
+function takeFlush() {
+  if (!takeId || !takePersistOk) return Promise.resolve();
+  var to = recordedChunks.length;
+  if (to <= takeFlushIdx) return Promise.resolve();
+  var slice = recordedChunks.slice(takeFlushIdx, to);
+  takeFlushIdx = to;
+  var seq = takeSeq++;
+  var id = takeId;
+  return pcm24FromChunks(slice).then(function(buf) {
+    takeBytes += buf.length;
+    if (takeBytes > TAKE_MAX_BYTES) { takePersistOk = false; return; }
+    return takeDb('readwrite', function(st) {
+      st.put({ k: id + '|' + ('000000' + seq).slice(-6), take: id, seq: seq, buf: buf });
+    });
+  }).catch(function() { takePersistOk = false; });
+}
+
+function takeStopPersist() {
+  if (takeFlushTimer) { clearInterval(takeFlushTimer); takeFlushTimer = null; }
+  return takeFlush();
+}
+
+function takeDiscard(id) {
+  id = id || takeId;
+  if (!id) return Promise.resolve();
+  return takeDb('readwrite', function(st) {
+    var req = st.openCursor();
+    req.onsuccess = function() {
+      var cur = req.result;
+      if (!cur) return;
+      if (cur.value && cur.value.take === id) cur.delete();
+      cur.continue();
+    };
+  }).catch(function(){});
+}
+
+function takePurgeOld() {
+  var cut = Date.now() - TAKE_MAX_AGE;
+  var dead = {};
+  return takeDb('readwrite', function(st) {
+    var req = st.openCursor();
+    req.onsuccess = function() {
+      var cur = req.result;
+      if (!cur) return;
+      var v = cur.value;
+      if (v && v.meta && v.ts < cut) dead[v.take] = true;
+      if (v && dead[v.take]) cur.delete();
+      cur.continue();
+    };
+  }).catch(function(){});
+}
+
+/* Newest take that actually has audio behind it. */
+function takeFindRecoverable() {
+  var metas = [], bytes = {};
+  return takeDb('readonly', function(st) {
+    var req = st.openCursor();
+    req.onsuccess = function() {
+      var cur = req.result;
+      if (!cur) return;
+      var v = cur.value;
+      if (v && v.meta) metas.push(v);
+      else if (v && v.buf) bytes[v.take] = (bytes[v.take] || 0) + v.buf.length;
+      cur.continue();
+    };
+  }).then(function() {
+    metas.sort(function(a, b) { return b.ts - a.ts; });
+    for (var i = 0; i < metas.length; i++) {
+      var n = bytes[metas[i].take] || 0;
+      if (n > SAMPLE_RATE * 3) {            // at least a second of audio
+        metas[i].bytes = n;
+        metas[i].seconds = n / 3 / (metas[i].rate || SAMPLE_RATE);
+        return metas[i];
+      }
+    }
+    return null;
+  }).catch(function() { return null; });
+}
+
+function takeLoad(id) {
+  var blocks = [];
+  return takeDb('readonly', function(st) {
+    var req = st.openCursor();
+    req.onsuccess = function() {
+      var cur = req.result;
+      if (!cur) return;
+      var v = cur.value;
+      if (v && v.take === id && v.buf) blocks.push(v);
+      cur.continue();
+    };
+  }).then(function() {
+    blocks.sort(function(a, b) { return a.seq - b.seq; });
+    var n = 0, i;
+    for (i = 0; i < blocks.length; i++) n += blocks[i].buf.length;
+    var all = new Uint8Array(n), off = 0;
+    for (i = 0; i < blocks.length; i++) { all.set(blocks[i].buf, off); off += blocks[i].buf.length; }
+    return all;
+  });
+}
+
+function showRecoverCard(meta) {
+  recoveredTake = meta;
+  var card = $('#recoverCard'), txt = $('#recoverText');
+  if (!card) return;
+  var mins = Math.floor(meta.seconds / 60), secs = Math.round(meta.seconds % 60);
+  var who = meta.speaker ? (' by ' + meta.speaker) : '';
+  if (txt) {
+    txt.textContent = 'A recording of ' + mins + ':' + ('0' + secs).slice(-2)
+      + who + (meta.room ? (' in room ' + meta.room) : '')
+      + ' was interrupted before it was saved. The audio is intact \u2014 recover it to check and download.';
+  }
+  card.style.display = 'block';
+}
+
+function hideRecoverCard() {
+  var card = $('#recoverCard');
+  if (card) card.style.display = 'none';
+  recoveredTake = null;
+}
+
+function handleRecoverTake() {
+  if (!recoveredTake) return;
+  var meta = recoveredTake;
+  var btn = $('#recoverBtn');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class=\"spinner-dark\"></span> Recovering...'; }
+  setState(STATE.PROCESSING);
+  setStatus('Rebuilding the recording...', 'info');
+  showScreen('processingScreen');
+
+  takeLoad(meta.take).then(function(bytes) {
+    if (!bytes || !bytes.length) throw new Error('nothing stored');
+    var rate = meta.rate || SAMPLE_RATE;
+    /* The stored bytes ARE the WAV payload, so nothing is re-encoded and
+       the file is identical to one that was never interrupted. */
+    wavBlob = wavFromPcm24(bytes, rate);
+    var samples = floatFromPcm24(bytes);
+    recordedSamplesCache = samples;
+    recordedChunks = [];
+    takeId = meta.take;            // keep ownership so Re-record clears it
+    bleedResult = null;            // the live reference did not survive the reload
+    hideRecoverCard();
+    var analysis = analyzeRecording(samples, rate);
+    setState(STATE.QUALITY_CHECK);
+    showQualityCheck(analysis, samples);
+    setStatus('\u2713 Recording recovered \u2014 check it and download', 'success');
+  }).catch(function(e) {
+    setStatus('Could not recover that recording: ' + (e && e.message ? e.message : e), 'error');
+    setState(STATE.IDLE);
+    showScreen('homeScreen');
+    if (btn) { btn.disabled = false; btn.innerHTML = '\u21BA Recover it'; }
+  });
+}
+
+function handleDiscardTake() {
+  if (recoveredTake) takeDiscard(recoveredTake.take);
+  hideRecoverCard();
+  setStatus('Unfinished recording discarded', 'info');
 }
 
 function annotationPlatformURL() {
@@ -2414,6 +2904,8 @@ function handleEndCall() {
 }
 
 function handleReRecord() {
+  if (takeId) { takeDiscard(takeId); takeId = ''; }
+  hideRecoverCard();
   ddu = null; peerDriveFileId = ''; peerDriveConvId = '';
   stopRefCapture();
   refEnv = [];
@@ -2454,6 +2946,7 @@ function handleDisconnect() {
 }
 
 function fullCleanup() {
+  clearGuestRetry();
   stopRecording();
   stopMeter();
   stopPlayback();
@@ -2462,6 +2955,7 @@ function fullCleanup() {
   if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
   remoteStream = null;
   destroyPeer();
+  sessionClear();
 }
 
 /* ====== COPY / SHARE ====== */
@@ -2495,6 +2989,9 @@ window.addEventListener('error', function(e) { e.preventDefault(); }, { passive:
 window.addEventListener('unhandledrejection', function(e) { e.preventDefault(); }, { passive: false });
 
 document.addEventListener('visibilitychange', function() {
+  /* A backgrounded tab is what the OS kills first, so get the audio
+     captured so far onto disk right now rather than at the next tick. */
+  if (document.hidden && isRecording) { try { takeFlush(); } catch(e) {} }
   if (document.hidden && isRecording) {
     // Recording continues in background — no action needed
   }
@@ -2510,7 +3007,7 @@ window.addEventListener('beforeunload', function(e) {
 /* ====== ONLINE/OFFLINE HANDLING ====== */
 window.addEventListener('online', function() {
   if (state !== STATE.IDLE && state !== STATE.QUALITY_CHECK && state !== STATE.PROCESSING) {
-    setStatus('\u2713 Internet wapas aaya', 'success');
+    setStatus('\u2713 Internet is back', 'success');
   }
 }, { passive: true });
 
@@ -2551,7 +3048,7 @@ function saveProfile() {
   if (gender && validGenders.indexOf(gender) === -1) { setStatus('Invalid gender', 'error'); return; }
   if (age && validAges.indexOf(age) === -1) { setStatus('Invalid age range', 'error'); return; }
 
-  if (!name) { setStatus('Speaker Name daalo', 'error'); $('#setupName').focus(); return; }
+  if (!name) { setStatus('Enter a Speaker Name', 'error'); $('#setupName').focus(); return; }
   if (!lang) { setStatus('Please choose a language', 'error'); $('#setupLang').focus(); return; }
   if (!gender) { setStatus('Please select a gender', 'error'); $('#setupGender').focus(); return; }
   if (!age) { setStatus('Please select an age range', 'error'); $('#setupAge').focus(); return; }
@@ -2619,9 +3116,49 @@ function init() {
     showSetupScreen();
   }
 
+  /* An interrupted take outlives the page, so offer it back. */
+  try {
+    takeFindRecoverable().then(function(meta) {
+      if (meta) showRecoverCard(meta);
+      else takePurgeOld();
+    });
+  } catch(e) {}
+
+  /* Warm the TURN credentials up now, in the background, so that pressing
+     Create or Join does not pay for a slow backend round trip. */
+  try { startTurnPrefetch(); } catch(e) {}
+
+  /* Refresh survival: if this tab was in a room a moment ago, go back to
+     it rather than dumping the user on the home screen with a dead code. */
+  var sess = hasProfile() ? sessionRead() : null;
+  if (sess) {
+    resumedSession = true;
+    reclaimTries = 0;
+    /* Show the room immediately. Otherwise the home screen stays live while
+       the mic and the peer come up, and a second tap there would mint a
+       different room code — exactly the confusion this resume exists to end. */
+    var rcd0 = $('#roomCodeDisplay'); if (rcd0) rcd0.textContent = sess.code;
+    showScreen('waitingScreen');
+    var cb0 = $('#createBtn'); if (cb0) cb0.disabled = true;
+    var jb0 = $('#joinBtn');   if (jb0) jb0.disabled = true;
+    if (sess.role === 'host') {
+      setStatus('Reopening room ' + sess.code + '...', 'info');
+      setTimeout(function() { handleCreateRoom(sess.code); }, 300);
+    } else {
+      var jc = $('#joinCode'); if (jc) jc.value = sess.code;
+      setStatus('Rejoining room ' + sess.code + '...', 'info');
+      setTimeout(function() { handleJoinRoom(sess.code); }, 300);
+    }
+    if (sess.rec) {
+      setTimeout(function() {
+        setStatus('\u26A0 The page reloaded mid-recording \u2014 recover it from the card on the home screen', 'warning');
+      }, 4000);
+    }
+  }
+
   var params = new URLSearchParams(window.location.search);
   var urlRoom = sanitizeRoomCode(params.get('room') || '');
-  if (urlRoom && urlRoom.length >= 4) {
+  if (!resumedSession && urlRoom && urlRoom.length >= 4) {
     /* if no profile, still show setup first — join after save */
     if (hasProfile()) {
       $('#joinCode').value = urlRoom;
@@ -2632,8 +3169,8 @@ function init() {
     }
   }
 
-  $('#createBtn').onclick = handleCreateRoom;
-  $('#joinBtn').onclick = handleJoinRoom;
+  $('#createBtn').onclick = function() { handleCreateRoom(); };
+  $('#joinBtn').onclick = function() { handleJoinRoom(); };
   $('#joinCode').addEventListener('keydown', function(e) { if (e.key === 'Enter') handleJoinRoom(); }, { passive: false });
   $('#joinCode').addEventListener('input', function(e) { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); }, { passive: false });
   $('#recBtn').onclick = handleStartRecording;
@@ -2646,6 +3183,8 @@ function init() {
   $('#downloadBtn').onclick = downloadWAV;
   $('#uploadToAnnotateBtn').onclick = goToAnnotationPlatform;
   $('#reRecordBtn').onclick = handleReRecord;
+  $('#recoverBtn').onclick = handleRecoverTake;
+  $('#recoverDiscardBtn').onclick = handleDiscardTake;
   $('#endCallBtn').onclick = handleEndCall;
   $('#hpCheckBtn').onclick = function() { runHeadphoneCheck(); };
   $('#netCheckBtn').onclick = function() { runNetworkCheck(); };

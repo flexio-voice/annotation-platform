@@ -1000,6 +1000,14 @@
       </div>
     </div>
 
+      <div id="recoverCard" class="card" style="display:none;border-left:4px solid var(--amber,#B45309)">
+        <div class="card-title">⚠ Unfinished recording found</div>
+        <p id="recoverText" class="muted" style="margin:6px 0 12px"></p>
+        <div class="input-group">
+          <button id="recoverBtn" class="btn btn-primary">↺ Recover it</button>
+          <button id="recoverDiscardBtn" class="btn btn-ghost">Discard</button>
+        </div>
+      </div>
     <!-- ===== HOME SCREEN ===== -->
     <div id="homeScreen" class="screen">
       <div class="hero">
@@ -1266,6 +1274,8 @@
   </div>
 
   <!-- PeerJS — vendored locally (no CDN, no supply-chain risk) -->
+  <link rel="preconnect" href="https://0.peerjs.com" crossorigin>
+  <link rel="dns-prefetch" href="https://0.peerjs.com">
   <script src="config.js"></script>
   <script src="peerjs.min.js"></script>
 
