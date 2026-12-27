@@ -265,11 +265,44 @@ function destroyPeer() {
 }
 
 /* ====== MIC ACCESS WITH FALLBACK ====== */
+/* ====== RAW MIC ======
+   The SOP wants the audio exactly as it occurred: it carries ambient
+   tags ([traffic], [wind], [static]) that annotators are expected to
+   hear and mark, and it says not to suppress what happens naturally.
+   Browsers turn echo cancellation, noise suppression and auto gain ON
+   by default, all of which rewrite the signal, so every tier below
+   turns them off explicitly. Because echo cancellation is off, the
+   other speaker's voice would leak in through loudspeakers — headphones
+   are what keeps the "no cross-channel bleed" rule true. */
+const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+
+/* what the browser actually applied — constraints can be ignored */
+let micProcessing = { ec: null, ns: null, agc: null, raw: null, tier: -1, rate: null, native: null };
+
 function getMic() {
+  var legacy = {
+    googEchoCancellation: false, googAutoGainControl: false,
+    googNoiseSuppression: false, googHighpassFilter: false,
+    googTypingNoiseDetection: false, googAudioMirroring: false
+  };
+  function cfg(extra, withLegacy) {
+    var a = {};
+    for (var k in extra) a[k] = extra[k];
+    for (var r in RAW_AUDIO) a[r] = RAW_AUDIO[r];
+    if (withLegacy) for (var g in legacy) a[g] = legacy[g];
+    return { audio: a };
+  }
+  /* The SOP wants 48 kHz captured natively, not resampled up from 44.1.
+     So ask for exactly 48 kHz first and only relax it if the device
+     refuses; when that happens the capture rate is reported in the
+     quality check instead of being hidden. */
   var configs = [
-    { audio: { sampleRate: { ideal: SAMPLE_RATE }, channelCount: { exact: 1 }, echoCancellation: true, noiseSuppression: false, autoGainControl: true } },
-    { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false } },
-    { audio: true }
+    cfg({ sampleRate: { exact: SAMPLE_RATE }, channelCount: { exact: 1 } }, true),
+    cfg({ sampleRate: { exact: SAMPLE_RATE }, channelCount: { exact: 1 } }, false),
+    cfg({ sampleRate: { exact: SAMPLE_RATE } }, false),
+    cfg({ sampleRate: { ideal: SAMPLE_RATE }, channelCount: { ideal: 1 } }, false),
+    cfg({}, false),
+    { audio: true }   // last resort only — processing state is reported to the user
   ];
   var idx = 0;
 
@@ -283,6 +316,7 @@ function getMic() {
         idx++;
         return tryNext();
       }
+      readMicProcessing(stream, idx);
       return stream;
     }).catch(function(e) {
       if (e.name === 'NotAllowedError') throw new Error('Mic permission denied — browser settings mein allow karo');
@@ -292,6 +326,270 @@ function getMic() {
     });
   }
   return tryNext();
+}
+
+/* Read back what the device really did. A constraint is a request, not a
+   guarantee — some phones and headsets force processing on regardless. */
+function readMicProcessing(stream, tier) {
+  micProcessing = { ec: null, ns: null, agc: null, raw: null, tier: tier, rate: null, native: null };
+  try {
+    var t = stream.getAudioTracks()[0];
+    var s = (t && t.getSettings) ? t.getSettings() : {};
+    micProcessing.ec = (typeof s.echoCancellation === 'boolean') ? s.echoCancellation : null;
+    micProcessing.ns = (typeof s.noiseSuppression === 'boolean') ? s.noiseSuppression : null;
+    micProcessing.agc = (typeof s.autoGainControl === 'boolean') ? s.autoGainControl : null;
+    var known = [micProcessing.ec, micProcessing.ns, micProcessing.agc].filter(function(v){ return v !== null; });
+    micProcessing.raw = known.length ? known.every(function(v){ return v === false; }) : null;
+    micProcessing.rate = (typeof s.sampleRate === 'number') ? s.sampleRate : null;
+    micProcessing.native = (micProcessing.rate === null) ? null : (micProcessing.rate === SAMPLE_RATE);
+  } catch(e) {}
+  return micProcessing;
+}
+
+function micProcessingLabel() {
+  var m = micProcessing;
+  if (m.raw === true)  return { pass: true,  text: 'Raw \u2014 koi processing nahi' };
+  if (m.raw === null)  return { pass: true,  text: 'Browser ne report nahi kiya \u2014 raw request bheji gayi thi' };
+  var on = [];
+  if (m.ec)  on.push('echo cancellation');
+  if (m.ns)  on.push('noise suppression');
+  if (m.agc) on.push('auto gain');
+  return { pass: false, text: 'Device ne ' + on.join(' + ') + ' ON rakha \u2014 audio original nahi hai' };
+}
+
+/* ============================================================
+   HEADPHONE CHECK
+   Echo cancellation is off so the audio stays original, which means
+   a speaker talking on loudspeaker will have the other person's
+   voice picked up by their own mic — exactly the bleed the SOP
+   forbids, and nothing can remove it afterwards.
+
+   This plays a short tone out of whatever the output device is and
+   listens on the mic at that frequency. Headphones: the mic hears
+   almost nothing. Loudspeaker: the mic hears it loudly. The point
+   is to catch a bad setup in two seconds instead of after a wasted
+   three-minute conversation.
+   ============================================================ */
+
+const HP_FREQ = 3150;        // above most room noise, well inside phone-speaker range
+const HP_TONE_MS = 900;
+const HP_RATIO_DB = 12;      // tone must rise this much over baseline to count as heard
+
+let hpResult = null;         // { heard:bool, deltaDb:number } | null
+let hpRunning = false;
+
+function fmtDb(v) {
+  var r = Math.round(v);
+  return (r > 0 ? '+' : '') + r + ' dB';
+}
+
+function hpMeasureDb(analyser, freqHz, sampleRate, buf) {
+  analyser.getFloatFrequencyData(buf);
+  var binHz = sampleRate / analyser.fftSize;
+  var centre = Math.round(freqHz / binHz);
+  var best = -Infinity;
+  for (var i = Math.max(0, centre - 2); i <= Math.min(buf.length - 1, centre + 2); i++) {
+    if (buf[i] > best) best = buf[i];
+  }
+  return best;
+}
+
+function hpAverage(analyser, sampleRate, buf, ms) {
+  return new Promise(function(resolve) {
+    var vals = [];
+    var t = setInterval(function() {
+      var v = hpMeasureDb(analyser, HP_FREQ, sampleRate, buf);
+      if (isFinite(v)) vals.push(v);
+    }, 40);
+    setTimeout(function() {
+      clearInterval(t);
+      if (!vals.length) { resolve(null); return; }
+      vals.sort(function(a, b){ return a - b; });
+      resolve(vals[Math.floor(vals.length * 0.8)]);   // 80th pct, ignores brief dips
+    }, ms);
+  });
+}
+
+async function runHeadphoneCheck() {
+  if (hpRunning) return hpResult;
+  if (!localStream) { setHpUI('error', 'Mic ready nahi hai'); return null; }
+  hpRunning = true;
+  setHpUI('running', 'Test chal raha hai — 2 second chup raho...');
+
+  var ctx = null, osc = null, gain = null;
+  try {
+    ctx = new AudioContext();
+    var analyser = ctx.createAnalyser();
+    analyser.fftSize = 4096;
+    analyser.smoothingTimeConstant = 0;
+    ctx.createMediaStreamSource(localStream).connect(analyser);
+    var buf = new Float32Array(analyser.frequencyBinCount);
+    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch(e) {} }
+
+    var baseline = await hpAverage(analyser, ctx.sampleRate, buf, 450);
+
+    osc = ctx.createOscillator();
+    gain = ctx.createGain();
+    osc.frequency.value = HP_FREQ;
+    gain.gain.value = 0.25;
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start();
+
+    await new Promise(function(r){ setTimeout(r, 120); });   // let it reach the speaker
+    var during = await hpAverage(analyser, ctx.sampleRate, buf, HP_TONE_MS);
+
+    try { osc.stop(); } catch(e) {}
+
+    if (baseline === null || during === null) {
+      hpResult = null;
+      setHpUI('unknown', 'Test complete nahi hua — headphone khud check kar lo');
+    } else {
+      var delta = during - baseline;
+      hpResult = { heard: delta >= HP_RATIO_DB, deltaDb: delta };
+      if (hpResult.heard) {
+        setHpUI('bad', 'Loudspeaker detected (' + fmtDb(delta) + ') \u2014 doosre ki awaaz tumhare mic mein aayegi. Headphone lagao.');
+      } else {
+        setHpUI('good', 'Headphone detected \u2014 bleed ka khatra nahi (' + fmtDb(delta) + ')');
+      }
+    }
+  } catch(e) {
+    hpResult = null;
+    setHpUI('unknown', 'Test nahi chal paya \u2014 headphone khud check kar lo');
+  } finally {
+    try { if (osc) osc.disconnect(); if (gain) gain.disconnect(); } catch(e) {}
+    try { if (ctx) ctx.close(); } catch(e) {}
+    hpRunning = false;
+  }
+  updateRecButtonWarning();
+  return hpResult;
+}
+
+function setHpUI(state, msg) {
+  var box = $('#hpResult'), btn = $('#hpCheckBtn');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = msg;
+    box.style.color = state === 'good' ? 'var(--green)'
+                    : state === 'bad' ? 'var(--red)'
+                    : state === 'error' ? 'var(--red)'
+                    : 'var(--text2)';
+  }
+  if (btn) {
+    btn.disabled = (state === 'running');
+    btn.innerHTML = state === 'running'
+      ? '<span class="spinner-dark"></span> Check ho raha hai...'
+      : '\uD83C\uDFA7 Headphone Check Karo';
+  }
+}
+
+function updateRecButtonWarning() {
+  var warn = $('#hpRecWarn');
+  if (!warn) return;
+  if (hpResult && hpResult.heard) {
+    warn.style.display = 'block';
+    warn.textContent = '\u26A0 Loudspeaker pe ho \u2014 record karoge to doosre ki awaaz tumhari file mein aayegi aur recording reject ho sakti hai.';
+  } else {
+    warn.style.display = 'none';
+  }
+}
+
+/* ============================================================
+   BLEED MEASUREMENT
+   The headphone check only tells you about the setup. This measures
+   the actual recording: while recording, the remote speaker's audio
+   envelope is captured alongside. Afterwards we compare how quiet
+   the local track gets when the remote person is talking versus when
+   they are silent. On headphones those two floors match. If their
+   voice is leaking into this mic, the floor rises whenever they talk.
+   ============================================================ */
+
+const BLEED_FRAME_MS = 40;
+const BLEED_WARN_DB = 8;      // floor lifting this much = their voice is in the file
+
+let refEnv = [];              // remote envelope: rms per frame, from recording start
+let refAnalyser = null;
+let refTimer = null;
+let bleedResult = null;       // { db, ratioDb, verdict } | null
+
+function startRefCapture() {
+  refEnv = [];
+  bleedResult = null;
+  if (!remoteStream || !audioCtx) return;
+  try {
+    refAnalyser = audioCtx.createAnalyser();
+    refAnalyser.fftSize = 2048;
+    refAnalyser.smoothingTimeConstant = 0;
+    audioCtx.createMediaStreamSource(remoteStream).connect(refAnalyser);
+    var buf = new Float32Array(refAnalyser.fftSize);
+    refTimer = setInterval(function() {
+      if (!isRecording) return;
+      refAnalyser.getFloatTimeDomainData(buf);
+      var s = 0;
+      for (var i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+      refEnv.push(Math.sqrt(s / buf.length));
+    }, BLEED_FRAME_MS);
+  } catch(e) { refEnv = []; }
+}
+
+function stopRefCapture() {
+  if (refTimer) { clearInterval(refTimer); refTimer = null; }
+  refAnalyser = null;
+}
+
+function pct(sorted, p) {
+  if (!sorted.length) return 0;
+  var i = Math.min(sorted.length - 1, Math.max(0, Math.floor(sorted.length * p)));
+  return sorted[i];
+}
+
+/* Exposed for tests: pure function over the two envelopes. */
+function analyzeBleed(localEnv, remoteEnv) {
+  var n = Math.min(localEnv.length, remoteEnv.length);
+  if (n < 50) return null;                       // too short to say anything
+
+  var rSorted = remoteEnv.slice(0, n).slice().sort(function(a,b){ return a-b; });
+  var rLoudThr = pct(rSorted, 0.80);
+  var rQuietThr = pct(rSorted, 0.35);
+  if (rLoudThr <= 0) return null;                // remote never spoke — nothing to detect
+
+  var whenLoud = [], whenQuiet = [];
+  for (var i = 0; i < n; i++) {
+    if (remoteEnv[i] >= rLoudThr) whenLoud.push(localEnv[i]);
+    else if (remoteEnv[i] <= rQuietThr) whenQuiet.push(localEnv[i]);
+  }
+  if (whenLoud.length < 15 || whenQuiet.length < 15) return null;
+
+  whenLoud.sort(function(a,b){ return a-b; });
+  whenQuiet.sort(function(a,b){ return a-b; });
+
+  /* The 20th percentile is this mic's floor in each condition: the
+     moments the local person was NOT talking. */
+  var floorLoud = pct(whenLoud, 0.20);
+  var floorQuiet = pct(whenQuiet, 0.20);
+
+  var lSorted = localEnv.slice(0, n).slice().sort(function(a,b){ return a-b; });
+  var ownVoice = pct(lSorted, 0.95);
+
+  var eps = 1e-9;
+  var db = 20 * Math.log10((floorLoud + eps) / (floorQuiet + eps));
+  var ratioDb = 20 * Math.log10((floorLoud + eps) / (ownVoice + eps));
+
+  return {
+    db: db,
+    ratioDb: ratioDb,
+    verdict: db >= BLEED_WARN_DB ? 'bleed' : 'clean'
+  };
+}
+
+function localEnvelopeFrom(samples, sampleRate) {
+  var step = Math.max(1, Math.round(sampleRate * BLEED_FRAME_MS / 1000));
+  var out = [];
+  for (var i = 0; i + step <= samples.length; i += step) {
+    var s = 0;
+    for (var j = i; j < i + step; j++) s += samples[j] * samples[j];
+    out.push(Math.sqrt(s / step));
+  }
+  return out;
 }
 
 /* ====== AUDIO METER (rAF-based for performance) ====== */
@@ -576,6 +874,7 @@ function startRecording(stream) {
 
     isRecording = true;
     recordingStartTime = Date.now();
+    startRefCapture();
     startTimer();
   }
 
@@ -604,6 +903,7 @@ function startRecording(stream) {
 }
 
 function stopRecording() {
+  stopRefCapture();
   isRecording = false;
   stopTimer();
   if (workletNode) { try { workletNode.disconnect(); workletNode.port.close(); } catch(e) {} workletNode = null; }
@@ -754,6 +1054,37 @@ function analyzeRecording(samples, sampleRate) {
 
   checks.push({ pass: true, label: 'Format', detail: 'WAV ' + BIT_DEPTH + '-bit, ' + (SAMPLE_RATE/1000) + 'kHz, Mono' });
 
+  var mp = micProcessingLabel();
+  checks.push({ pass: mp.pass, label: 'Audio Processing', detail: mp.text });
+
+  if (bleedResult) {
+    if (bleedResult.verdict === 'bleed') {
+      checks.push({ pass: false, label: 'Cross-channel Bleed',
+        detail: 'Doosre speaker ki awaaz is file mein hai (+' + bleedResult.db.toFixed(0) +
+                ' dB, uski awaaz tumhari se ' + Math.abs(bleedResult.ratioDb).toFixed(0) + ' dB dheemi) \u2014 headphone lagao' });
+    } else {
+      checks.push({ pass: true, label: 'Cross-channel Bleed',
+        detail: 'Measured \u2014 doosre speaker ki awaaz nahi mili (' + bleedResult.db.toFixed(0) + ' dB)' });
+    }
+  } else {
+    checks.push({ pass: true, label: 'Cross-channel Bleed', detail: 'Naapa nahi ja saka \u2014 khud sun ke check karo' });
+  }
+
+  if (hpResult) {
+    checks.push(hpResult.heard
+      ? { pass: false, label: 'Headphone Check', detail: 'Loudspeaker pe record hua \u2014 bleed ka khatra, sun ke verify karo' }
+      : { pass: true,  label: 'Headphone Check', detail: 'Headphone par record hua \u2014 bleed safe' });
+  } else {
+    checks.push({ pass: true, label: 'Headphone Check', detail: 'Check nahi chalaya gaya \u2014 bleed khud sun ke verify karo' });
+  }
+
+  if (micProcessing.native === false) {
+    checks.push({ pass: false, label: 'Native Sample Rate',
+      detail: 'Mic ne ' + micProcessing.rate + ' Hz diya \u2014 48 kHz tak resample hua, native nahi' });
+  } else if (micProcessing.native === true) {
+    checks.push({ pass: true, label: 'Native Sample Rate', detail: '48 kHz mic se seedha \u2014 koi resampling nahi' });
+  }
+
   if (peakDb > -3) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 clipping risk!' });
   else if (peakDb < -30) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 bahut dhimi' });
   else checks.push({ pass: true, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2713' });
@@ -871,14 +1202,259 @@ function setStatus(text, type) {
 
 /* ====== DATA CHANNEL ====== */
 function handleDataMessage(data) {
+  /* Binary frames belong to the peer-file transfer, not the control protocol. */
+  if (data instanceof ArrayBuffer) { fileRecvChunk(data); return; }
+  if (ArrayBuffer.isView(data)) { fileRecvChunk(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)); return; }
+
   if (!data || typeof data !== 'object') return;
   if (typeof data.type !== 'string') return;
   // Security: only allow known message types
-  var allowed = ['hb','startRecording','stopRecording','ready'];
+  var allowed = ['hb','startRecording','stopRecording','ready',
+                 'file-offer','file-accept','file-meta','file-done','file-ack','file-abort'];
   if (allowed.indexOf(data.type) === -1) return;
-  if (data.type === 'hb') { lastHeartbeat = Date.now(); return; }
-  if (data.type === 'startRecording') startRecordingLocal();
-  if (data.type === 'stopRecording') handleStopRecording();
+
+  switch (data.type) {
+    case 'hb': lastHeartbeat = Date.now(); return;
+    case 'startRecording': startRecordingLocal(); return;
+    case 'stopRecording': handleStopRecording(); return;
+    case 'file-offer':   onFileOffer(data);  return;
+    case 'file-accept':  onFileAccept();     return;
+    case 'file-meta':    onFileMeta(data);   return;
+    case 'file-done':    onFileDone(data);   return;
+    case 'file-ack':     onFileAck();        return;
+    case 'file-abort':   onFileAbort();      return;
+  }
+}
+
+/* ============================================================
+   PEER FILE TRANSFER — guest's WAV travels to the host over the
+   data channel that is already open, so one person ends up with
+   both speakers' files and can upload the pair in one go.
+   ============================================================ */
+
+const FT_CHUNK = 16 * 1024;          // safe payload per data-channel frame
+const FT_HIGH_WATER = 1 * 1024 * 1024; // pause sending above this buffered amount
+const FT_LOW_WATER = 256 * 1024;      // resume below this
+
+/* outgoing (guest side) */
+let ftSending = false;
+let ftAbort = false;
+
+/* incoming (host side) */
+let ftRecv = null;       // { name, size, speaker, lang, received, parts }
+let peerWavBlob = null;  // the other speaker's finished WAV
+let peerWavName = '';
+let peerWavSpeaker = '';
+
+function ftReset() {
+  ftSending = false;
+  ftAbort = false;
+  ftRecv = null;
+}
+
+function wavFileName() {
+  var lang = localStorage.getItem('vc_language') || localStorage.getItem('aap_userLang') || 'unknown';
+  var speaker = localStorage.getItem('vc_speakerName') || (myRole === 'host' ? 'spk1' : 'spk2');
+  var ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  return lang + '_' + roomCode + '_' + speaker + '_' + ts + '.wav';
+}
+
+/* ---------- guest: offer and send ---------- */
+
+function offerFileToPeer() {
+  if (!wavBlob || myRole !== 'guest') return;
+  if (!conn || !conn.open) { setFtStatus('Call connected nahi hai \u2014 file bhej nahi sakte', 'error'); return; }
+  if (ftSending) return;
+  setFtStatus('Host ko file bhejne ki taiyari...', 'info');
+  sendData({
+    type: 'file-offer',
+    name: wavFileName(),
+    size: wavBlob.size,
+    speaker: localStorage.getItem('vc_speakerName') || 'spk2',
+    lang: localStorage.getItem('vc_language') || ''
+  });
+}
+
+function onFileAccept() {
+  if (myRole !== 'guest' || !wavBlob || ftSending) return;
+  ftSending = true;
+  ftAbort = false;
+  sendData({
+    type: 'file-meta',
+    name: wavFileName(),
+    size: wavBlob.size,
+    speaker: localStorage.getItem('vc_speakerName') || 'spk2',
+    lang: localStorage.getItem('vc_language') || ''
+  });
+  ftSendLoop(0).catch(function(e) {
+    ftSending = false;
+    setFtStatus('Bhejne mein dikkat: ' + (e && e.message ? e.message : e), 'error');
+    sendData({ type: 'file-abort' });
+  });
+}
+
+function ftBufferedAmount() {
+  try {
+    var dc = conn && (conn.dataChannel || conn._dc);
+    return dc ? dc.bufferedAmount : 0;
+  } catch(e) { return 0; }
+}
+
+function ftWaitForDrain() {
+  return new Promise(function(resolve) {
+    if (ftBufferedAmount() < FT_HIGH_WATER) { resolve(); return; }
+    var tries = 0;
+    var t = setInterval(function() {
+      tries++;
+      if (ftBufferedAmount() < FT_LOW_WATER || tries > 600 || ftAbort || !conn || !conn.open) {
+        clearInterval(t); resolve();
+      }
+    }, 50);
+  });
+}
+
+async function ftSendLoop(offset) {
+  var total = wavBlob.size;
+  while (offset < total) {
+    if (ftAbort) throw new Error('aborted');
+    if (!conn || !conn.open) throw new Error('call disconnect ho gayi');
+    await ftWaitForDrain();
+    var end = Math.min(offset + FT_CHUNK, total);
+    var buf = await wavBlob.slice(offset, end).arrayBuffer();
+    conn.send(buf);
+    offset = end;
+    setFtProgress(offset / total, 'Bhej raha hu');
+    /* yield so the UI stays responsive */
+    if ((offset / FT_CHUNK) % 16 === 0) await new Promise(function(r){ setTimeout(r, 0); });
+  }
+  sendData({ type: 'file-done', size: total });
+  setFtStatus('File bhej di \u2014 host confirm kar raha hai...', 'info');
+}
+
+function onFileAck() {
+  ftSending = false;
+  setFtProgress(1, 'Bhej diya');
+  setFtStatus('\u2713 Host ko file mil gayi \u2014 wahi dono upload karega', 'success');
+}
+
+/* ---------- host: accept and receive ---------- */
+
+function onFileOffer(msg) {
+  if (myRole !== 'host') return;
+  if (typeof msg.size !== 'number' || msg.size <= 0 || msg.size > 400 * 1024 * 1024) return;
+  ftRecv = {
+    name: sanitizeFileName(msg.name),
+    size: msg.size,
+    speaker: sanitizeInput(msg.speaker || 'spk2'),
+    lang: sanitizeInput(msg.lang || ''),
+    received: 0,
+    parts: []
+  };
+  setFtStatus('Doosre speaker ki file aa rahi hai...', 'info');
+  setFtProgress(0, 'Le raha hu');
+  sendData({ type: 'file-accept' });
+}
+
+function onFileMeta(msg) {
+  if (myRole !== 'host') return;
+  if (!ftRecv) onFileOffer(msg);
+}
+
+function fileRecvChunk(buf) {
+  if (!ftRecv) return;
+  ftRecv.parts.push(buf);
+  ftRecv.received += buf.byteLength;
+  if (ftRecv.received > ftRecv.size + FT_CHUNK) { onFileAbort(); return; }
+  setFtProgress(ftRecv.received / ftRecv.size, 'Le raha hu');
+}
+
+function onFileDone(msg) {
+  if (!ftRecv) return;
+  var expected = (msg && typeof msg.size === 'number') ? msg.size : ftRecv.size;
+  if (ftRecv.received < expected) {
+    setFtStatus('File adhoori aayi \u2014 dobara bhejne ko bolo', 'error');
+    ftRecv = null;
+    return;
+  }
+  peerWavBlob = new Blob(ftRecv.parts, { type: 'audio/wav' });
+  peerWavName = ftRecv.name;
+  peerWavSpeaker = ftRecv.speaker;
+  ftRecv = null;
+  sendData({ type: 'file-ack' });
+  setFtProgress(1, 'Mil gaya');
+  setFtStatus('\u2713 Dono speakers ki file tumhare paas hai', 'success');
+  renderPeerFileBox();
+  updateHandoffButton();
+}
+
+function onFileAbort() {
+  ftRecv = null;
+  ftSending = false;
+  ftAbort = true;
+  setFtStatus('Transfer ruk gaya \u2014 dobara try karo', 'error');
+}
+
+function sanitizeFileName(n) {
+  if (typeof n !== 'string') return 'speaker2.wav';
+  var clean = n.replace(/[^\w.\-]/g, '_').slice(0, 120);
+  if (!/\.wav$/i.test(clean)) clean += '.wav';
+  return clean;
+}
+
+/* ---------- transfer UI ---------- */
+
+function setFtProgress(frac, phase) {
+  var box = $('#ftBox'), bar = $('#ftBar'), pct = $('#ftPct'), ph = $('#ftPhase');
+  if (box) box.style.display = 'block';
+  var p = Math.max(0, Math.min(1, frac));
+  if (bar) bar.style.width = (p * 100).toFixed(1) + '%';
+  if (pct) pct.textContent = Math.round(p * 100) + '%';
+  if (ph && phase) ph.textContent = phase;
+}
+
+function setFtStatus(msg, kind) {
+  var el = $('#ftMsg');
+  if (!el) return;
+  el.textContent = msg;
+  el.style.color = kind === 'error' ? 'var(--red)'
+                 : kind === 'success' ? 'var(--green)'
+                 : 'var(--text2)';
+}
+
+function renderPeerFileBox() {
+  var el = $('#peerFileBox');
+  if (!el || !peerWavBlob) return;
+  el.style.display = 'block';
+  el.innerHTML =
+    '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
+    '<div class="info-row"><span>Speaker 2 (' + peerWavSpeaker + ')</span><span>' + (peerWavBlob.size/1048576).toFixed(1) + ' MB</span></div>';
+  var note = $('#ftHint');
+  if (note) note.textContent = 'Dono files tumhare paas hain. Ab "Annotation Platform pe bhejo" dabao.';
+}
+
+/* Decide what the transfer card should show, each time the quality
+   screen opens. Host receives, guest sends. */
+function setupTransferCard() {
+  var card = $('#ftCard');
+  var btn = $('#ftSendBtn');
+  var hint = $('#ftHint');
+  if (!card) return;
+
+  var live = !!(conn && conn.open);
+  card.style.display = 'block';
+
+  if (myRole === 'guest') {
+    if (btn) { btn.style.display = live ? 'flex' : 'none'; btn.disabled = false; }
+    if (hint) hint.textContent = live
+      ? 'Annotation ke liye dono speakers ki file ek saath chahiye. Apni file host ko bhej do \u2014 wahi dono upload karega.'
+      : 'Call end ho chuki hai, file bhej nahi sakte. Apni WAV download karke host ko manually bhej do.';
+  } else {
+    if (btn) btn.style.display = 'none';
+    if (peerWavBlob) { renderPeerFileBox(); }
+    else if (hint) hint.textContent = live
+      ? 'Doosre speaker ke file bhejne ka intezaar... wo apni screen pe "Apni File Host Ko Bhejo" dabayega.'
+      : 'Call end ho chuki hai. Doosre speaker se uski WAV manually mangwa lo.';
+  }
 }
 
 function setupConn(c) {
@@ -1041,6 +1617,9 @@ function handleJoinRoom() {
 
 function onCallConnected() {
   if (state === STATE.CALL_ACTIVE || state === STATE.RECORDING) return;
+  hpResult = null;
+  var hpBox = $('#hpResult'); if (hpBox) hpBox.style.display = 'none';
+  updateRecButtonWarning();
   if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
   setState(STATE.CALL_ACTIVE);
   showScreen('callScreen');
@@ -1062,6 +1641,9 @@ function onCallConnected() {
 
 function handleStartRecording() {
   if (isRecording || state !== STATE.CALL_ACTIVE) return;
+  if (hpResult && hpResult.heard) {
+    if (!confirm('Loudspeaker detect hua hai.\n\nDoosre speaker ki awaaz tumhari file mein aa jayegi aur recording reject ho sakti hai.\n\nPhir bhi record karna hai?')) return;
+  }
   sendData({ type: 'startRecording' });
   startRecordingLocal();
 }
@@ -1097,6 +1679,10 @@ function processRecording() {
       recordedSamplesCache = samples;
       recordedChunks = [];
 
+      try {
+        bleedResult = analyzeBleed(localEnvelopeFrom(samples, SAMPLE_RATE), refEnv);
+      } catch(e) { bleedResult = null; }
+
       var analysis = analyzeRecording(samples, SAMPLE_RATE);
 
       var progEl = $('#encodeProgress');
@@ -1117,6 +1703,25 @@ function processRecording() {
 
 function showQualityCheck(analysis, samples) {
   showScreen('qualityScreen');
+
+  /* reset the end-call / re-record controls for this new recording */
+  var ecb = $('#endCallBtn');
+  if (ecb) {
+    var live = !!(conn && conn.open);
+    ecb.disabled = !live;
+    ecb.innerHTML = live ? '\uD83D\uDCF4 Call End Karo' : '\u2713 Call end ho gayi';
+    ecb.style.color = live ? '#fca5a5' : 'var(--text2)';
+    ecb.style.borderColor = live ? 'rgba(239,68,68,0.3)' : 'rgba(99,102,241,0.12)';
+  }
+  var rrb = $('#reRecordBtn');
+  if (rrb) rrb.disabled = false;
+  setupTransferCard();
+  updateHandoffButton();
+
+  var qnote = $('#qcCallNote');
+  if (qnote) qnote.textContent = (conn && conn.open)
+    ? 'Call abhi bhi chal rahi hai \u2014 file download karne ke baad call end karo'
+    : 'Call end ho chuki hai. File abhi bhi download kar sakte ho.';
   setStatus(analysis.allPass ? 'Quality check passed \u2713' : 'Quality issues \u2014 review karo', analysis.allPass ? 'success' : 'warning');
 
   var canvas = $('#qcWaveform');
@@ -1162,15 +1767,110 @@ function downloadWAV() {
   } catch(e) { setStatus('Download error: ' + e.message, 'error'); }
 }
 
+/* ============================================================
+   HANDOFF — park the recorded WAV(s) in IndexedDB and open the
+   annotation platform, which picks them up and loads them into
+   the upload step. No download / re-upload round trip.
+   ============================================================ */
+
+const HANDOFF_DB = 'vc_handoff';
+const HANDOFF_STORE = 'files';
+const HANDOFF_KEY = 'pending';
+
+function handoffOpenDB() {
+  return new Promise(function(resolve, reject) {
+    var req = indexedDB.open(HANDOFF_DB, 1);
+    req.onupgradeneeded = function() {
+      var db = req.result;
+      if (!db.objectStoreNames.contains(HANDOFF_STORE)) db.createObjectStore(HANDOFF_STORE, { keyPath: 'id' });
+    };
+    req.onsuccess = function() { resolve(req.result); };
+    req.onerror = function() { reject(req.error || new Error('IndexedDB open fail')); };
+  });
+}
+
+function handoffWrite(record) {
+  return handoffOpenDB().then(function(db) {
+    return new Promise(function(resolve, reject) {
+      var tx = db.transaction(HANDOFF_STORE, 'readwrite');
+      tx.objectStore(HANDOFF_STORE).put(record);
+      tx.oncomplete = function() { db.close(); resolve(); };
+      tx.onerror = function() { db.close(); reject(tx.error || new Error('IndexedDB write fail')); };
+    });
+  });
+}
+
+function annotationPlatformURL() {
+  return window.location.href.replace(/record\.html.*$/, 'index.html');
+}
+
 function goToAnnotationPlatform() {
-  downloadWAV();
-  setTimeout(function() {
-    window.open(window.location.href.replace(/record\.html.*/, 'index.html'), '_blank');
-  }, 800);
+  if (!wavBlob) { setStatus('WAV ready nahi hai', 'error'); return; }
+  var btn = $('#uploadToAnnotateBtn');
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-dark"></span> Bhej raha hu...'; }
+
+  var lang = localStorage.getItem('vc_language') || localStorage.getItem('aap_userLang') || '';
+  var me = localStorage.getItem('vc_speakerName') || (myRole === 'host' ? 'spk1' : 'spk2');
+
+  /* Whoever is holding the files sends what they have: both when the
+     peer transfer happened, otherwise just their own. */
+  var rec = {
+    id: HANDOFF_KEY,
+    ts: Date.now(),
+    lang: lang,
+    room: roomCode || '',
+    spk1: { name: wavFileName(), blob: wavBlob, speaker: me },
+    spk2: peerWavBlob ? { name: peerWavName, blob: peerWavBlob, speaker: peerWavSpeaker } : null
+  };
+
+  handoffWrite(rec).then(function() {
+    setStatus('\u2713 Annotation platform khul raha hai...', 'success');
+    window.location.href = annotationPlatformURL();
+  }).catch(function(e) {
+    /* Fall back to the old behaviour so the user is never stuck. */
+    if (btn) { btn.disabled = false; btn.innerHTML = '\uD83D\uDCE4 Annotation Platform pe bhejo'; }
+    setStatus('Direct bhejna fail hua (' + e.message + ') \u2014 download kar raha hu', 'warning');
+    downloadWAV();
+    setTimeout(function() { window.open(annotationPlatformURL(), '_blank'); }, 800);
+  });
+}
+
+function updateHandoffButton() {
+  var btn = $('#uploadToAnnotateBtn');
+  if (!btn) return;
+  btn.disabled = false;
+  btn.innerHTML = peerWavBlob
+    ? '\uD83D\uDCE4 Dono Files Annotation Platform Pe Bhejo'
+    : '\uD83D\uDCE4 Meri File Annotation Platform Pe Bhejo';
 }
 
 /* ====== RE-RECORD ====== */
+/* End the call but stay on the quality screen — fullCleanup() does not touch
+   wavBlob or recordedSamplesCache, so download and playback keep working. */
+function handleEndCall() {
+  ftAbort = true;
+  ftReset();
+  fullCleanup();
+  var btn = $('#endCallBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '\u2713 Call end ho gayi';
+    btn.style.color = 'var(--text2)';
+    btn.style.borderColor = 'rgba(99,102,241,0.12)';
+  }
+  var rr = $('#reRecordBtn');
+  if (rr) { rr.disabled = true; rr.title = 'Call end ho chuki hai'; }
+  var note = $('#qcCallNote');
+  if (note) note.textContent = 'Call end ho gayi. File abhi bhi download kar sakte ho.';
+  setStatus('\uD83D\uDCF4 Call end \u2014 recording safe hai', 'success');
+}
+
 function handleReRecord() {
+  stopRefCapture();
+  refEnv = [];
+  bleedResult = null;
+  ftReset();
+  peerWavBlob = null; peerWavName = ''; peerWavSpeaker = '';
   wavBlob = null;
   recordedChunks = [];
   recordedSamplesCache = null;
@@ -1397,6 +2097,12 @@ function init() {
   $('#downloadBtn').onclick = downloadWAV;
   $('#uploadToAnnotateBtn').onclick = goToAnnotationPlatform;
   $('#reRecordBtn').onclick = handleReRecord;
+  $('#endCallBtn').onclick = handleEndCall;
+  $('#hpCheckBtn').onclick = function() { runHeadphoneCheck(); };
+  $('#ftSendBtn').onclick = function() {
+    this.disabled = true;
+    offerFileToPeer();
+  };
 
   /* CSP-safe bindings — these were inline onclick attributes before */
   $('#setupSaveBtn').onclick = saveProfile;

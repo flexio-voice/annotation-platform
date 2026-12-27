@@ -1013,6 +1013,15 @@
         <span class="badge">24-bit</span>
         <span class="badge">WAV</span>
         <span class="badge">Mono</span>
+        <span class="badge">Raw / Unprocessed</span>
+      </div>
+
+      <div class="card" style="border-color:rgba(245,158,11,0.28); background:linear-gradient(135deg, rgba(17,24,39,0.6), rgba(120,53,15,0.18));">
+        <div class="card-title">🎧 Headphone Zaroori Hai</div>
+        <p style="color:var(--text2); font-size:13px; line-height:1.55;">
+          Recording bilkul <strong style="color:var(--text)">original</strong> rakhi jaati hai — noise cancellation, echo cancellation aur auto-gain sab band hain, kyunki SOP mein background noise bhi tag karna hota hai.<br><br>
+          Isi wajah se <strong style="color:#fbbf24">speaker pe baat mat karo</strong> — doosre ki awaaz tumhare mic mein aa jayegi aur bleed ho jayega. Headphone ya earphone zaroor lagao.
+        </p>
       </div>
 
       <!-- CREATE ROOM -->
@@ -1131,7 +1140,17 @@
         </div>
       </div>
 
+      <div class="card">
+        <div class="card-title">🎧 Headphone Check</div>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">
+          Recording original rakhi jaati hai, isliye echo cancellation band hai. Speaker pe baat karoge to doosre ki awaaz tumhare mic mein aa jayegi. Ye test 2 second mein bata dega.
+        </p>
+        <button id="hpCheckBtn" class="btn btn-outline">🎧 Headphone Check Karo</button>
+        <div id="hpResult" style="display:none; font-size:13px; margin-top:10px; line-height:1.5;"></div>
+      </div>
+
       <div class="call-buttons">
+        <div id="hpRecWarn" style="display:none; font-size:13px; color:var(--yellow); background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25); border-radius:var(--radius-sm); padding:10px 12px; line-height:1.5;"></div>
         <button id="recBtn" class="btn btn-danger" style="display:none;">🔴 Start Recording</button>
         <div id="guestWaitMsg" class="guest-wait-msg" style="display:none;">
           Host recording start karega — baat karte raho
@@ -1210,11 +1229,28 @@
         <div id="fileInfo"></div>
       </div>
 
+      <!-- PEER FILE TRANSFER -->
+      <div class="card" id="ftCard" style="display:none;">
+        <div class="card-title">🔄 Dono Files Ek Jagah</div>
+        <p id="ftHint" style="color:var(--text2); font-size:13px; margin-bottom:12px;"></p>
+        <div id="ftBox" style="display:none;">
+          <div class="level-label"><span id="ftPhase">Bhej raha hu</span><span id="ftPct">0%</span></div>
+          <div class="level-track"><div id="ftBar" class="level-bar" style="background:linear-gradient(90deg,var(--accent),var(--cyan));"></div></div>
+        </div>
+        <div id="ftMsg" style="font-size:13px; margin-top:10px;"></div>
+        <button id="ftSendBtn" class="btn btn-primary" style="margin-top:12px; display:none;">📨 Apni File Host Ko Bhejo</button>
+        <div id="peerFileBox" style="display:none; margin-top:12px;"></div>
+      </div>
+
       <div class="qc-actions">
         <button id="downloadBtn" class="btn btn-primary">💾 Download WAV</button>
-        <button id="uploadToAnnotateBtn" class="btn btn-outline">📤 Download & Open Annotation Platform</button>
-        <button id="reRecordBtn" class="btn btn-outline">🔄 Re-Record</button>
+        <button id="uploadToAnnotateBtn" class="btn btn-outline">📤 Download + Annotation Platform kholo</button>
+        <button id="reRecordBtn" class="btn btn-outline">🔄 Dobara Record Karo</button>
+        <button id="endCallBtn" class="btn btn-outline" style="border-color:rgba(239,68,68,0.3); color:#fca5a5;">📴 Call End Karo</button>
       </div>
+      <p id="qcCallNote" style="font-size:12px; color:var(--text2); text-align:center; margin-top:10px;">
+        Call abhi bhi chal rahi hai — file download karne ke baad call end karo
+      </p>
     </div>
 
   </div>

@@ -810,6 +810,81 @@ section('Security Hardening');
 })();
 
 
+// BLEED DETECTION TESTS
+// ============================================================
+
+section('Cross-channel Bleed Detection');
+
+(function(){
+  const BLEED_WARN_DB=8, eps=1e-9;
+  function pct(sorted,p){if(!sorted.length)return 0;
+    const i=Math.min(sorted.length-1,Math.max(0,Math.floor(sorted.length*p)));return sorted[i]}
+  function analyzeBleed(localEnv,remoteEnv){
+    const n=Math.min(localEnv.length,remoteEnv.length);
+    if(n<50)return null;
+    const rSorted=remoteEnv.slice(0,n).slice().sort((a,b)=>a-b);
+    const rLoudThr=pct(rSorted,0.80), rQuietThr=pct(rSorted,0.35);
+    if(rLoudThr<=0)return null;
+    const whenLoud=[],whenQuiet=[];
+    for(let i=0;i<n;i++){
+      if(remoteEnv[i]>=rLoudThr)whenLoud.push(localEnv[i]);
+      else if(remoteEnv[i]<=rQuietThr)whenQuiet.push(localEnv[i])}
+    if(whenLoud.length<15||whenQuiet.length<15)return null;
+    whenLoud.sort((a,b)=>a-b);whenQuiet.sort((a,b)=>a-b);
+    const floorLoud=pct(whenLoud,0.20), floorQuiet=pct(whenQuiet,0.20);
+    const lSorted=localEnv.slice(0,n).slice().sort((a,b)=>a-b);
+    const ownVoice=pct(lSorted,0.95);
+    const db=20*Math.log10((floorLoud+eps)/(floorQuiet+eps));
+    const ratioDb=20*Math.log10((floorLoud+eps)/(ownVoice+eps));
+    return {db,ratioDb,verdict:db>=BLEED_WARN_DB?'bleed':'clean'}}
+
+  // Build a 200-frame conversation: the two take turns, plus a noise floor.
+  function build(leak, noise){
+    noise=noise===undefined?0.002:noise;
+    const L=[],R=[];
+    for(let i=0;i<200;i++){
+      const remoteTalking = (i%40)<18;        // their turn
+      const localTalking  = (i%40)>=22 && (i%40)<38;  // my turn
+      const r = remoteTalking ? 0.30 : 0.0005;
+      let l = noise + (localTalking?0.28:0);
+      if(remoteTalking) l += r*leak;          // their voice entering my mic
+      R.push(r); L.push(l)}
+    return {L,R}}
+
+  let c=build(0);                 // headphones: nothing leaks
+  let r=analyzeBleed(c.L,c.R);
+  assert(r!==null,'clean: returns a result');
+  assert(r.verdict==='clean','clean: verdict is clean (got '+r.verdict+')');
+  assert(Math.abs(r.db)<2,'clean: floor barely moves ('+r.db.toFixed(1)+' dB)');
+
+  c=build(0.25);                  // loudspeaker: strong leak
+  r=analyzeBleed(c.L,c.R);
+  assert(r.verdict==='bleed','loud leak: detected (db='+r.db.toFixed(1)+')');
+  assert(r.db>20,'loud leak: large floor lift ('+r.db.toFixed(1)+' dB)');
+  assert(r.ratioDb<0,'loud leak: leak quieter than own voice ('+r.ratioDb.toFixed(1)+' dB)');
+
+  c=build(0.03);                  // quiet but audible leak
+  r=analyzeBleed(c.L,c.R);
+  assert(r.verdict==='bleed','faint leak: still detected ('+r.db.toFixed(1)+' dB)');
+
+  c=build(0.0015);                // leak below the room noise floor
+  r=analyzeBleed(c.L,c.R);
+  assert(r.verdict==='clean','leak under the noise floor is not flagged ('+r.db.toFixed(1)+' dB)');
+
+  // noisy room must not fake a bleed
+  c=build(0,0.02);
+  r=analyzeBleed(c.L,c.R);
+  assert(r.verdict==='clean','noisy room, no leak: still clean ('+r.db.toFixed(1)+' dB)');
+
+  // guards
+  assert(analyzeBleed([],[])===null,'empty input returns null');
+  assert(analyzeBleed([0.1,0.2],[0.1,0.2])===null,'too short returns null');
+  assert(analyzeBleed(new Array(200).fill(0.1),new Array(200).fill(0))===null,'silent remote returns null');
+  const one=build(0.25);
+  assert(analyzeBleed(one.L.slice(0,120),one.R)!==null,'uneven lengths handled');
+})();
+
+
 // ============================================================
 // RESULTS
 // ============================================================

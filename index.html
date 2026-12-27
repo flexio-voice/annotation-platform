@@ -307,9 +307,14 @@ progress{width:100%;height:6px;border-radius:3px;border:0;appearance:none}progre
       Duration: 3 to 5 minutes per conversation.
     </div>
     <p style="font-size:12px;color:var(--t2);margin-bottom:10px" id="ruleText"></p>
+    <div id="handoffBanner" style="display:none"></div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:10px;cursor:pointer">
+      <input type="checkbox" id="soloMode" style="width:auto;margin:0">
+      <span>Sirf ek speaker ka audio hai (single-speaker annotation)</span>
+    </label>
     <div class="form-grid">
       <div><label>Speaker 1 WAV file</label><input type="file" id="f0" accept=".wav,audio/wav"></div>
-      <div><label>Speaker 2 WAV file</label><input type="file" id="f1" accept=".wav,audio/wav"></div>
+      <div id="spk2Field"><label>Speaker 2 WAV file</label><input type="file" id="f1" accept=".wav,audio/wav"></div>
     </div>
     <div id="report" style="margin-top:10px"></div>
   </div>
@@ -336,7 +341,7 @@ progress{width:100%;height:6px;border-radius:3px;border:0;appearance:none}progre
     <div class="form-grid" id="convForm"></div>
     <h3 style="margin-top:14px">Speaker 1 Info</h3>
     <div class="form-grid" id="spkForm0"></div>
-    <h3 style="margin-top:14px">Speaker 2 Info</h3>
+    <h3 style="margin-top:14px" id="spk2Head">Speaker 2 Info</h3>
     <div class="form-grid" id="spkForm1"></div>
   </div>
 

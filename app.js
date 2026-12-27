@@ -600,6 +600,10 @@ function initUpload(){
   $('#ruleText').textContent=`Accepted: ${rules.rate/1000} kHz, ${rules.bits}-bit, ${rules.channels===1?'mono':rules.channels+' ch'} WAV, ${rules.minDur/60}-${rules.maxDur/60} min`;
   $('#report').innerHTML='';$('#syncCard').style.display='none';$('#detailsCard').style.display='none';$('#uploadActions').style.display='none';$('#uploadMsg').textContent='';
   buildConvForm();buildSpkForms();
+  const cb=$('#soloMode');if(cb)cb.checked=soloMode;
+  const hb=$('#handoffBanner');if(hb){hb.style.display='none';hb.innerHTML=''}
+  applySoloUI();
+  pickUpHandoff().catch(()=>{});
 }
 
 function updateUploadSteps(step){
@@ -652,9 +656,87 @@ async function loadAudio(k,file){
     if(w.lv.floor>-35||w.lv.loud-w.lv.floor<15)line('⚠ High background noise detected','warn');
     if(w.rate>=44100&&highBand(w.x,w.rate)<-70)line('⚠ Looks upsampled — record natively at 48kHz','warn');
   }catch(e){line('✗ '+e.message,'bad')}
+  if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
   if(spk[0]&&spk[1])onBothLoaded()}
 $('#f0').onchange=e=>loadAudio(0,e.target.files[0]);
 $('#f1').onchange=e=>loadAudio(1,e.target.files[0]);
+
+$('#soloMode')?.addEventListener('change',e=>{
+  soloMode=e.target.checked;applySoloUI();
+  if(!soloMode&&spk[1]&&spk[1].silent){spk[1]=null;resetAudio();
+    $('#syncCard').style.display='none';$('#detailsCard').style.display='none';$('#uploadActions').style.display='none'}
+  if(soloMode&&spk[0]&&!spk[1]){makeSoloPartner();onBothLoaded()}
+  if(typeof renderChecks==='function'&&segs.length)renderChecks();
+});
+
+/* ===== HANDOFF FROM THE RECORDING TOOL =====
+   record.html parks the finished WAV(s) in IndexedDB and navigates here.
+   Pick them up, drop them through the normal loadAudio() path so every
+   format check still runs, then clear the handoff so a refresh does not
+   reload stale audio. */
+const HANDOFF_DB='vc_handoff',HANDOFF_STORE='files',HANDOFF_KEY='pending';
+function handoffRead(){
+  return new Promise(resolve=>{
+    let req;try{req=indexedDB.open(HANDOFF_DB,1)}catch(e){return resolve(null)}
+    req.onupgradeneeded=()=>{const db=req.result;
+      if(!db.objectStoreNames.contains(HANDOFF_STORE))db.createObjectStore(HANDOFF_STORE,{keyPath:'id'})};
+    req.onerror=()=>resolve(null);
+    req.onsuccess=()=>{const db=req.result;
+      let tx;try{tx=db.transaction(HANDOFF_STORE,'readonly')}catch(e){db.close();return resolve(null)}
+      const g=tx.objectStore(HANDOFF_STORE).get(HANDOFF_KEY);
+      g.onsuccess=()=>{db.close();resolve(g.result||null)};
+      g.onerror=()=>{db.close();resolve(null)}}});
+}
+function handoffClear(){
+  try{const req=indexedDB.open(HANDOFF_DB,1);
+    req.onsuccess=()=>{const db=req.result;
+      try{db.transaction(HANDOFF_STORE,'readwrite').objectStore(HANDOFF_STORE).delete(HANDOFF_KEY)}catch(e){}
+      setTimeout(()=>db.close(),200)}}catch(e){}
+}
+async function pickUpHandoff(){
+  const rec=await handoffRead();
+  if(!rec||!rec.spk1||!rec.spk1.blob)return;
+  if(Date.now()-(rec.ts||0)>6*60*60*1000){handoffClear();return}
+  const banner=$('#handoffBanner');
+  if(banner){banner.style.display='';banner.className='help';
+    banner.innerHTML='<b>Recording tool se files aayi hain</b><br>'+
+      (rec.spk2?'Dono speakers ki WAV load ho rahi hain — download/upload ki zaroorat nahi.'
+               :'Ek speaker ki WAV load ho rahi hai (single-speaker mode).')}
+  if(!rec.spk2){
+    soloMode=true;const cb=$('#soloMode');if(cb)cb.checked=true;applySoloUI();
+  }
+  const f1=new File([rec.spk1.blob],rec.spk1.name||'speaker1.wav',{type:'audio/wav'});
+  await loadAudio(0,f1);
+  if(rec.spk2&&rec.spk2.blob){
+    const f2=new File([rec.spk2.blob],rec.spk2.name||'speaker2.wav',{type:'audio/wav'});
+    await loadAudio(1,f2);
+  }
+  if(rec.lang&&meta.conv&&!meta.conv.language){
+    const name=Object.keys(LANGS).find(k=>LANGS[k]===rec.lang);
+    if(name)meta.conv.language=name;
+  }
+  handoffClear();
+  if(banner)banner.innerHTML='<b>\u2713 Files load ho gayi</b><br>Ab neeche details bharo aur upload karo.';
+}
+
+/* ===== SOLO (single-speaker) MODE =====
+   Rather than branch the 19 places that assume two speakers, solo mode
+   substitutes a silent track of the same length for speaker 2. Align,
+   mixing and auto-cut then behave correctly on their own. Only the
+   places where a fake speaker would reach the client - the Drive
+   upload, the metadata form and the exported record - are guarded. */
+let soloMode=false;
+function makeSoloPartner(){
+  const a=spk[0];if(!a||spk[1])return;
+  const x=new Float32Array(a.n);
+  spk[1]={tag:1,rate:a.rate,bits:a.bits,channels:a.channels,n:a.n,x,file:null,silent:true,lv:levels(x)};
+}
+function applySoloUI(){
+  const f=$('#spk2Field'),h=$('#spk2Head'),fm=$('#spkForm1');
+  if(f)f.style.display=soloMode?'none':'';
+  if(h)h.style.display=soloMode?'none':'';
+  if(fm)fm.style.display=soloMode?'none':'';
+}
 
 function resetAudio(){segs=[];total=0;au.pause();au.removeAttribute('src');Object.values(urls).forEach(URL.revokeObjectURL);urls={}}
 function onBothLoaded(){
@@ -700,11 +782,12 @@ $('#uploadDriveBtn').onclick=async()=>{
   const c=meta.conv;
   if(!c.language){$('#uploadMsg').textContent='Please select a language';$('#uploadMsg').className='bad';return}
   if(!c.id||!/^[\w-]{1,60}$/.test(c.id)){$('#uploadMsg').textContent='Enter a Conversation ID (letters, numbers, dashes only)';$('#uploadMsg').className='bad';return}
-  if(!spk[0]||!spk[1]){$('#uploadMsg').textContent='Load both audio files first';$('#uploadMsg').className='bad';return}
+  if(!spk[0]||(!soloMode&&!spk[1])){$('#uploadMsg').textContent='Load both audio files first';$('#uploadMsg').className='bad';return}
   updateUploadSteps(3);
   $('#uploadDriveBtn').disabled=true;$('#uploadProg').style.display='';$('#uploadMsg').className='';
   try{
-    const files=[[c.id+'_spk1.wav',new Uint8Array(await spk[0].file.arrayBuffer())],[c.id+'_spk2.wav',new Uint8Array(await spk[1].file.arrayBuffer())]];
+    const files=[[c.id+'_spk1.wav',new Uint8Array(await spk[0].file.arrayBuffer())]];
+    if(!soloMode&&spk[1]&&spk[1].file)files.push([c.id+'_spk2.wav',new Uint8Array(await spk[1].file.arrayBuffer())]);
     const all=files.reduce((a,f)=>a+f[1].length,0);let done=0;
     for(const [name,data] of files){
       $('#uploadMsg').textContent='Uploading: '+name+' ...';
@@ -719,8 +802,8 @@ $('#uploadDriveBtn').onclick=async()=>{
     currentConvId=c.id;
     // Save conversation record
     await api({action:'saveConversation',userId:currentUser.userId,
-      record:{conversation:c,speakers:meta.spk,durationSec:+total.toFixed(3),segments:[]},
-      spk1FileId:uploadedFileIds.spk1,spk2FileId:uploadedFileIds.spk2,status:'Uploaded'});
+      record:{conversation:c,speakers:soloMode?meta.spk.slice(0,1):meta.spk,speakerCount:soloMode?1:2,durationSec:+total.toFixed(3),segments:[]},
+      spk1FileId:uploadedFileIds.spk1,spk2FileId:soloMode?'':uploadedFileIds.spk2,status:'Uploaded'});
     $('#uploadMsg').className='ok';$('#uploadMsg').textContent='✓ Upload complete! Opening annotation page...';
     // Show annotate nav
     $('#navAnnotate').style.display='';
@@ -732,13 +815,22 @@ $('#uploadDriveBtn').onclick=async()=>{
 async function openAnnotation(convId){
   currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
   $('#annotateTitle').textContent='Annotate: '+convId;$('#annotateStatus').textContent='Loading...';
-  if(spk[0]&&spk[1]&&meta.conv.id===convId){
+  if(spk[0]&&spk[1]&&meta.conv.id===convId&&!(soloMode&&spk[1]&&!spk[1].silent)){
     $('#annotateStatus').textContent='Audio loaded. Start annotating below.';$('#annotateStatus').className='ok';
     setupAnnotateWorkspace();return}
   try{
     const r=await api({action:'getConversation',userId:currentUser.userId,convId});
     meta.conv={...r.conversation,id:convId,language:r.conversation.language};
+    /* A solo conversation stores one Speakers row and leaves spk2FileId
+       empty, so either signal identifies it. Both are required to be
+       meaningful before trusting them, so a malformed response cannot
+       turn a normal two-speaker conversation into a solo one. */
+    const savedSolo = r.speakerCount===1
+      || (Array.isArray(r.speakers) && r.speakers.length===1)
+      || (r.audioUrls && r.audioUrls.spk1 && !r.audioUrls.spk2);
+    soloMode=!!savedSolo;
     if(r.speakers&&r.speakers.length>=2){meta.spk=[r.speakers[0]||{},r.speakers[1]||{}]}
+    else if(r.speakers&&r.speakers.length===1){meta.spk=[r.speakers[0]||{},{country:'India'}]}
     if(r.hasAnnotation){
       const ann=await api({action:'getAnnotation',userId:currentUser.userId,convId});
       if(ann.annotation){
@@ -749,7 +841,7 @@ async function openAnnotation(convId){
         if(ann.annotation.confirmations)meta.ok=ann.annotation.confirmations;
       }
     }
-    $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio files to begin</b><p style="margin:4px 0">Download the WAV files from Google Drive (links were shared when uploaded), then load them here.</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div><div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div></div>';
+    $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio file'+(soloMode?'':'s')+' to begin</b><p style="margin:4px 0">Download the WAV '+(soloMode?'file':'files')+' from Google Drive (links were shared when uploaded), then load '+(soloMode?'it':'them')+' here.'+(soloMode?' This conversation was recorded with a single speaker.':'')+'</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div>'+(soloMode?'':'<div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div>')+'</div>';
     const af0=$('#af0'),af1=$('#af1');
     if(af0)af0.onchange=e=>{loadAudioForAnnotate(0,e.target.files[0])};
     if(af1)af1.onchange=e=>{loadAudioForAnnotate(1,e.target.files[0])};
@@ -761,6 +853,7 @@ async function loadAudioForAnnotate(k,file){
   try{const w=await readWav(file),err=formatErrors(w);
     if(err.length){alert('File rejected: '+err.join(', '));return}
     w.x=toFloat(w);w.lv=levels(w.x);spk[k]=w;
+    if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
     if(spk[0]&&spk[1]){
       applyOffset(segs.length>0);
       if(!segs.length)autoCut();
@@ -967,9 +1060,11 @@ function segErrors(i){const e=[],s=segs[i];let any=false;
     if(bad?.length)e.push(`Invalid tag ${bad[0]}`)}}
   if(!any)e.push('Transcript is empty');return e}
 
-function problems(){const p=[],c=meta.conv;if(!spk[0]||!spk[1])return['Load both audio files first'];
+function problems(){const p=[],c=meta.conv;
+  if(!spk[0])return[soloMode?'Load the audio file first':'Load both audio files first'];
+  if(!soloMode&&!spk[1])return['Load both audio files first'];
   for(const [k,n] of Object.entries({language:'Language',id:'Conversation ID',topic:'Topic'}))if(!c[k])p.push(n+' is required');
-  meta.spk.forEach((s,k)=>{for(const f of ['userId','age','gender','native','state','country'])if(!s[f])p.push(`Speaker ${k+1}: ${f} is required`)});
+  (soloMode?meta.spk.slice(0,1):meta.spk).forEach((s,k)=>{for(const f of ['userId','age','gender','native','state','country'])if(!s[f])p.push(`Speaker ${k+1}: ${f} is required`)});
   segs.forEach((s,i)=>{if(len(i)>=rules.maxSeg)p.push(`Segment ${i+1} is over ${rules.maxSeg} seconds`);
     if(i&&inSpeech(i)&&!s.checked)p.push(`Cut ${i} is in speech — listen and tick the box`);
     segErrors(i).forEach(e=>p.push(`Seg ${i+1}: ${e}`));
@@ -983,8 +1078,9 @@ function renderChecks(){const p=problems();
   $('#submitAnnotation').disabled=!!p.length||!API_URL}
 
 /* ====== SAVE & SUBMIT ====== */
-function buildRecord(){const c=meta.conv;return{conversation:{...c,languageCode:LANGS[c.language]},speakers:meta.spk,
-  speaker2StartOffsetSec:(pad[1]-pad[0])/rules.rate,sampleRate:rules.rate,bitDepth:rules.bits,durationSec:+total.toFixed(3),confirmations:meta.ok,
+function buildRecord(){const c=meta.conv;return{conversation:{...c,languageCode:LANGS[c.language]},
+  speakers:soloMode?meta.spk.slice(0,1):meta.spk,speakerCount:soloMode?1:2,
+  speaker2StartOffsetSec:soloMode?0:(pad[1]-pad[0])/rules.rate,sampleRate:rules.rate,bitDepth:rules.bits,durationSec:+total.toFixed(3),confirmations:meta.ok,
   segments:segs.map((s,i)=>({segment:i+1,start:+s.start.toFixed(3),end:+end(i).toFixed(3),
     speakers:s.spk.map((d,k)=>({speaker:k+1,emotion:d.emo,text:(d.text||'').trim(),...((d.norm||'').trim()?{normalised:(d.norm||'').trim()}:{})})).filter(d=>d.text)}))}}
 
