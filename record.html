@@ -892,7 +892,7 @@
   <div class="header">
     <h1>🎙️ <span>Voice</span>Capture</h1>
     <div style="display:flex; align-items:center; gap:10px;">
-      <div id="profileChip" class="profile-chip" style="display:none;" title="Profile edit karo">
+      <div id="profileChip" class="profile-chip" style="display:none;" title="Edit profile">
         <span class="profile-name" id="chipName"></span>
         <span class="profile-lang" id="chipLang"></span>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
@@ -919,7 +919,7 @@
       <div class="setup-hero">
         <div class="setup-hero-icon">👤</div>
         <h2>Speaker Profile Setup</h2>
-        <p>Recording start karne se pehle apni info daalo</p>
+        <p>Fill in your details before starting a recording</p>
       </div>
 
       <div class="card">
@@ -928,13 +928,13 @@
         <div class="form-group">
           <label class="form-label">Speaker Name / ID <span class="required">*</span></label>
           <input id="setupName" class="form-input" type="text" placeholder="e.g. Rahul_01" maxlength="50" autocomplete="off">
-          <div class="form-hint">Real name mat daalo — PII nahi chahiye. Code ya pseudonym use karo</div>
+          <div class="form-hint">Do not use your real name — no PII. Use a code or pseudonym</div>
         </div>
 
         <div class="form-group">
           <label class="form-label">Recording Language <span class="required">*</span></label>
           <select id="setupLang" class="form-select">
-            <option value="" disabled selected>Language choose karo</option>
+            <option value="" disabled selected>Choose a language</option>
             <optgroup label="── P0 Languages ──">
               <option value="hi">Hindi (हिन्दी)</option>
               <option value="bn">Bengali (বাংলা)</option>
@@ -996,7 +996,7 @@
       <button id="setupSaveBtn" class="btn btn-primary">✅ Save &amp; Continue</button>
 
       <div class="setup-footer">
-        <p>Yeh info annotation metadata ke liye use hogi — PII nahi rakhi jayegi</p>
+        <p>This info is used for annotation metadata — no PII will be stored</p>
       </div>
     </div>
 
@@ -1026,7 +1026,7 @@
       <!-- CREATE ROOM -->
       <div class="card">
         <div class="card-title">📞 New Recording Session</div>
-        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Room create karo aur code share karo dusre speaker ke saath</p>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Create a room and share the code with the other speaker</p>
         <button id="createBtn" class="btn btn-primary">📞 Create Room</button>
       </div>
 
@@ -1035,7 +1035,7 @@
       <!-- JOIN ROOM -->
       <div class="card">
         <div class="card-title">🔗 Join Session</div>
-        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Room code daalo jo tumhe mila hai</p>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Enter the room code you received</p>
         <div class="input-group">
           <input id="joinCode" class="code-input" type="text" maxlength="6" placeholder="ABC123" inputmode="text" autocapitalize="characters" style="letter-spacing:6px;font-size:20px;">
           <button id="joinBtn" class="btn btn-primary btn-sm" style="min-width:100px;">🔗 Join</button>
@@ -1045,7 +1045,7 @@
       <!-- ALREADY RECORDED -->
       <div class="card" style="border-color: rgba(16,185,129,0.15); background: linear-gradient(135deg, rgba(17,24,39,0.6), rgba(6,78,59,0.2));">
         <div class="card-title">📂 Already Recorded?</div>
-        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">RODE Reporter ya kisi aur app se record kiya hai? Direct upload karo annotation platform pe</p>
+        <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">Recorded with RODE Reporter or another app? Upload directly to the annotation platform</p>
         <button id="directUploadBtn" class="btn btn-outline" style="border-color: rgba(16,185,129,0.25); color: var(--green);">
           📤 Upload Existing WAV
         </button>
@@ -1055,30 +1055,30 @@
       <div class="card">
         <div class="card-title">📶 Network Check</div>
         <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">
-          Call banegi ya nahi, ye pehle hi pata kar lo — baad mein 3 minute barbaad karne se behtar hai.
+          Check if your connection can handle a call — better to know now than waste 3 minutes later.
         </p>
-        <button id="netCheckBtn" class="btn btn-outline">📶 Network Check Karo</button>
+        <button id="netCheckBtn" class="btn btn-outline">📶 Run Network Check</button>
         <div id="netCheckResult" style="display:none; font-size:13px; margin-top:10px; line-height:1.55;"></div>
       </div>
 
       <!-- HOW IT WORKS -->
       <div class="instructions">
-        <h4>Kaise kaam karta hai?</h4>
+        <h4>How it works</h4>
         <div class="step">
           <div class="step-num">1</div>
-          <div class="step-text">Speaker 1: Room create karo → 6-char code milega</div>
+          <div class="step-text">Speaker 1: Create a room → you get a 6-char code</div>
         </div>
         <div class="step">
           <div class="step-num">2</div>
-          <div class="step-text">Speaker 2: Code daal ke join karo — call connect hogi</div>
+          <div class="step-text">Speaker 2: Enter the code and join — call connects</div>
         </div>
         <div class="step">
           <div class="step-num">3</div>
-          <div class="step-text">Natural baat karo — sirf tumhara mic record hoga (zero bleed)</div>
+          <div class="step-text">Talk naturally — only your mic is recorded (zero bleed)</div>
         </div>
         <div class="step">
           <div class="step-num">4</div>
-          <div class="step-text">Stop karo → quality check → download/upload WAV</div>
+          <div class="step-text">Stop → quality check → download / upload WAV</div>
         </div>
       </div>
     </div>
@@ -1098,8 +1098,8 @@
 
       <div class="card">
         <div class="waiting-pulse">
-          <p>Speaker 2 ka wait ho raha hai<span class="waiting-dots"></span></p>
-          <p style="margin-top:8px; font-size:12px;">Code share karo WhatsApp/SMS pe</p>
+          <p>Waiting for Speaker 2<span class="waiting-dots"></span></p>
+          <p style="margin-top:8px; font-size:12px;">Share the code via WhatsApp / SMS</p>
         </div>
       </div>
 
@@ -1115,7 +1115,7 @@
             <div id="levelBar" class="level-bar"></div>
           </div>
         </div>
-        <p style="color:var(--text2); font-size:12px;">Kuch bolo — bar hilna chahiye. Level 20-70% best hai.</p>
+        <p style="color:var(--text2); font-size:12px;">Speak — the bar should move. Level 20–70% is ideal.</p>
       </div>
 
       <button id="disconnectBtn" class="btn btn-outline" style="margin-top:8px;">❌ Cancel</button>
@@ -1152,9 +1152,9 @@
       <div class="card">
         <div class="card-title">🎧 Headphone Check</div>
         <p style="color:var(--text2); font-size:13px; margin-bottom:12px;">
-          Recording original rakhi jaati hai, isliye echo cancellation band hai. Speaker pe baat karoge to doosre ki awaaz tumhare mic mein aa jayegi. Ye test 2 second mein bata dega.
+          Echo cancellation is off to keep the recording raw. If you use the loudspeaker, the other person's voice will leak into your mic. This test takes 2 seconds.
         </p>
-        <button id="hpCheckBtn" class="btn btn-outline">🎧 Headphone Check Karo</button>
+        <button id="hpCheckBtn" class="btn btn-outline">🎧 Run Headphone Check</button>
         <div id="hpResult" style="display:none; font-size:13px; margin-top:10px; line-height:1.5;"></div>
       </div>
 
@@ -1162,7 +1162,7 @@
         <div id="hpRecWarn" style="display:none; font-size:13px; color:var(--yellow); background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25); border-radius:var(--radius-sm); padding:10px 12px; line-height:1.5;"></div>
         <button id="recBtn" class="btn btn-danger" style="display:none;">🔴 Start Recording</button>
         <div id="guestWaitMsg" class="guest-wait-msg" style="display:none;">
-          Host recording start karega — baat karte raho
+          The host will start the recording — keep talking
         </div>
         <button id="disconnectBtn2" class="btn btn-outline">❌ Disconnect</button>
       </div>
@@ -1209,8 +1209,8 @@
     <div id="processingScreen" class="screen" style="display:none;">
       <div class="processing-box">
         <div class="spinner"></div>
-        <p>Audio process ho raha hai...</p>
-        <p id="encodeProgress" style="color:var(--text2); font-size:13px; margin-top:8px;">24-bit WAV encode ho raha hai</p>
+        <p>Processing audio...</p>
+        <p id="encodeProgress" style="color:var(--text2); font-size:13px; margin-top:8px;">Encoding 24-bit WAV</p>
       </div>
     </div>
 
@@ -1240,26 +1240,26 @@
 
       <!-- PEER FILE TRANSFER -->
       <div class="card" id="ftCard" style="display:none;">
-        <div class="card-title">🔄 Dono Files Ek Jagah</div>
+        <div class="card-title">🔄 Both Files in One Place</div>
         <p id="ftHint" style="color:var(--text2); font-size:13px; margin-bottom:12px;"></p>
         <div id="ftBox" style="display:none;">
-          <div class="level-label"><span id="ftPhase">Bhej raha hu</span><span id="ftPct">0%</span></div>
+          <div class="level-label"><span id="ftPhase">Sending</span><span id="ftPct">0%</span></div>
           <div class="level-track"><div id="ftBar" class="level-bar" style="background:linear-gradient(90deg,var(--accent),var(--cyan));"></div></div>
         </div>
         <div id="ftRelayWarn" style="display:none; font-size:12.5px; line-height:1.55; color:var(--yellow); background:rgba(245,158,11,0.08); border:1px solid rgba(245,158,11,0.25); border-radius:var(--radius-sm); padding:10px 12px; margin-top:10px;"></div>
         <div id="ftMsg" style="font-size:13px; margin-top:10px;"></div>
-        <button id="ftSendBtn" class="btn btn-primary" style="margin-top:12px; display:none;">📨 Apni File Host Ko Bhejo</button>
+        <button id="ftSendBtn" class="btn btn-primary" style="margin-top:12px; display:none;">📨 Send Your File to Host</button>
         <div id="peerFileBox" style="display:none; margin-top:12px;"></div>
       </div>
 
       <div class="qc-actions">
         <button id="downloadBtn" class="btn btn-primary">💾 Download WAV</button>
-        <button id="uploadToAnnotateBtn" class="btn btn-outline">📤 Download + Annotation Platform kholo</button>
-        <button id="reRecordBtn" class="btn btn-outline">🔄 Dobara Record Karo</button>
-        <button id="endCallBtn" class="btn btn-outline" style="border-color:rgba(239,68,68,0.3); color:#fca5a5;">📴 Call End Karo</button>
+        <button id="uploadToAnnotateBtn" class="btn btn-outline">📤 Download + Open Annotation Platform</button>
+        <button id="reRecordBtn" class="btn btn-outline">🔄 Record Again</button>
+        <button id="endCallBtn" class="btn btn-outline" style="border-color:rgba(239,68,68,0.3); color:#fca5a5;">📴 End Call</button>
       </div>
       <p id="qcCallNote" style="font-size:12px; color:var(--text2); text-align:center; margin-top:10px;">
-        Call abhi bhi chal rahi hai — file download karne ke baad call end karo
+        The call is still active — end the call after downloading your files
       </p>
     </div>
 

@@ -16,7 +16,7 @@ const AudioCtor = (typeof AudioContext !== 'undefined') ? AudioContext
                 : null;
 
 function makeAudioCtx(opts) {
-  if (!AudioCtor) throw new Error('Is browser mein audio support nahi hai');
+  if (!AudioCtor) throw new Error('This browser does not support audio');
   var ctx;
   try { ctx = new AudioCtor(opts || {}); }
   catch(e) { ctx = new AudioCtor(); }          // iOS rejects some option sets
@@ -319,7 +319,7 @@ function initPeer(id, attempt) {
           try { peer.destroy(); } catch(e) {}
           setTimeout(function() { initPeer(id, attempt + 1).then(resolve).catch(reject); }, delay);
         } else {
-          reject(new Error('Server se connect nahi ho paya — internet check karo'));
+          reject(new Error('Could not connect to server — check your internet'));
         }
       }, 10000 + (attempt * 5000)); // longer timeout on retries for slow networks
 
@@ -355,12 +355,12 @@ function initPeer(id, attempt) {
         if (!settled) return;
         var type = err && err.type;
         if (type === 'peer-unavailable') {
-          failJoin('Room nahi mila \u2014 code check karo');
+          failJoin('Room not found \u2014 check the code');
         } else if (type === 'network' || type === 'server-error') {
-          if (state === STATE.CONNECTING) failJoin('Server se connect nahi ho paya \u2014 internet check karo');
-          else setStatus('\u26A0 Network problem \u2014 reconnect ho raha hai', 'warning');
+          if (state === STATE.CONNECTING) failJoin('Could not connect to server \u2014 check your internet');
+          else setStatus('\u26A0 Network problem \u2014 reconnecting', 'warning');
         } else if (type === 'unavailable-id') {
-          failJoin('Ye room code pehle se use mein hai');
+          failJoin('This room code is already in use');
         } else if (state === STATE.CONNECTING) {
           failJoin('Connection error: ' + type);
         }
@@ -443,8 +443,8 @@ function getMic() {
       readMicProcessing(stream, idx);
       return stream;
     }).catch(function(e) {
-      if (e.name === 'NotAllowedError') throw new Error('Mic permission denied — browser settings mein allow karo');
-      if (e.name === 'NotFoundError') throw new Error('Mic nahi mila — headset connect karo');
+      if (e.name === 'NotAllowedError') throw new Error('Mic permission denied — allow it in browser settings');
+      if (e.name === 'NotFoundError') throw new Error('Mic not found — connect a headset');
       idx++;
       return tryNext();
     });
@@ -472,13 +472,13 @@ function readMicProcessing(stream, tier) {
 
 function micProcessingLabel() {
   var m = micProcessing;
-  if (m.raw === true)  return { pass: true,  text: 'Raw \u2014 koi processing nahi' };
-  if (m.raw === null)  return { pass: true,  text: 'Browser ne report nahi kiya \u2014 raw request bheji gayi thi' };
+  if (m.raw === true)  return { pass: true,  text: 'Raw \u2014 no processing applied' };
+  if (m.raw === null)  return { pass: true,  text: 'Browser did not report \u2014 raw was requested' };
   var on = [];
   if (m.ec)  on.push('echo cancellation');
   if (m.ns)  on.push('noise suppression');
   if (m.agc) on.push('auto gain');
-  return { pass: false, text: 'Device ne ' + on.join(' + ') + ' ON rakha \u2014 audio original nahi hai' };
+  return { pass: false, text: 'Device kept ' + on.join(' + ') + ' ON \u2014 audio is not raw' };
 }
 
 /* ============================================================
@@ -536,9 +536,9 @@ function hpAverage(analyser, sampleRate, buf, ms) {
 
 async function runHeadphoneCheck() {
   if (hpRunning) return hpResult;
-  if (!localStream) { setHpUI('error', 'Mic ready nahi hai'); return null; }
+  if (!localStream) { setHpUI('error', 'Mic not ready'); return null; }
   hpRunning = true;
-  setHpUI('running', 'Test chal raha hai — 2 second chup raho...');
+  setHpUI('running', 'Running test — stay silent for 2 seconds...');
 
   var ctx = null, osc = null, gain = null;
   try {
@@ -566,19 +566,19 @@ async function runHeadphoneCheck() {
 
     if (baseline === null || during === null) {
       hpResult = null;
-      setHpUI('unknown', 'Test complete nahi hua — headphone khud check kar lo');
+      setHpUI('unknown', 'Test did not complete — check headphones yourself');
     } else {
       var delta = during - baseline;
       hpResult = { heard: delta >= HP_RATIO_DB, deltaDb: delta };
       if (hpResult.heard) {
-        setHpUI('bad', 'Loudspeaker detected (' + fmtDb(delta) + ') \u2014 doosre ki awaaz tumhare mic mein aayegi. Headphone lagao.');
+        setHpUI('bad', 'Loudspeaker detected (' + fmtDb(delta) + ') \u2014 the other person\'s voice will leak into your mic. Use headphones.');
       } else {
-        setHpUI('good', 'Headphone detected \u2014 bleed ka khatra nahi (' + fmtDb(delta) + ')');
+        setHpUI('good', 'Headphone detected \u2014 no bleed risk (' + fmtDb(delta) + ')');
       }
     }
   } catch(e) {
     hpResult = null;
-    setHpUI('unknown', 'Test nahi chal paya \u2014 headphone khud check kar lo');
+    setHpUI('unknown', 'Test could not run \u2014 check headphones yourself');
   } finally {
     try { if (osc) osc.disconnect(); if (gain) gain.disconnect(); } catch(e) {}
     try { if (ctx) ctx.close(); } catch(e) {}
@@ -601,8 +601,8 @@ function setHpUI(state, msg) {
   if (btn) {
     btn.disabled = (state === 'running');
     btn.innerHTML = state === 'running'
-      ? '<span class="spinner-dark"></span> Check ho raha hai...'
-      : '\uD83C\uDFA7 Headphone Check Karo';
+      ? '<span class="spinner-dark"></span> Checking...'
+      : '\uD83C\uDFA7 Run Headphone Check';
   }
 }
 
@@ -611,7 +611,7 @@ function updateRecButtonWarning() {
   if (!warn) return;
   if (hpResult && hpResult.heard) {
     warn.style.display = 'block';
-    warn.textContent = '\u26A0 Loudspeaker pe ho \u2014 record karoge to doosre ki awaaz tumhari file mein aayegi aur recording reject ho sakti hai.';
+    warn.textContent = '\u26A0 You are on loudspeaker \u2014 the other person's voice will leak into your file and the recording may be rejected.';
   } else {
     warn.style.display = 'none';
   }
@@ -746,8 +746,8 @@ async function reportConnectionPath(pc) {
     if (el) {
       el.style.display = 'inline';
       el.textContent = relay ? '\u00b7 relay' : '\u00b7 direct';
-      el.title = relay ? 'TURN relay ke through — mobile data pe yahi hota hai'
-                       : 'Seedha peer-to-peer — sabse tez';
+      el.title = relay ? 'Connected via TURN relay — normal on mobile data'
+                       : 'Direct peer-to-peer — fastest';
     }
   } catch(e) {}
 }
@@ -793,7 +793,7 @@ function probeIce(servers, policy, ms) {
 }
 
 async function runNetworkCheck() {
-  setNetCheckUI('running', 'Network check chal raha hai...');
+  setNetCheckUI('running', 'Running network check...');
   await loadTurnServers();
 
   var direct = await probeIce(ICE_SERVERS, null, 6000);
@@ -820,22 +820,22 @@ function renderNetCheck() {
   switch (netCheck.verdict) {
     case 'relay-ready':
       kind = 'good';
-      msg = '\u2713 Network theek hai. TURN relay bhi chaalu hai \u2014 mobile data se mobile data pe bhi call banegi.';
+      msg = '\u2713 Network is good. TURN relay is active \u2014 calls will work even on mobile data to mobile data.';
       break;
     case 'direct-maybe':
       kind = 'warn';
-      msg = '\u26A0 STUN chal raha hai, par TURN relay set nahi hai. WiFi pe call aksar ban jayegi. '
-          + 'Dono log mobile data pe honge to shayad connect na ho \u2014 tab relay chahiye hoga.';
+      msg = '\u26A0 STUN is working, but TURN relay is not set up. Calls on WiFi will usually work. '
+          + 'If both speakers are on mobile data, the call may not connect \u2014 a relay would be needed.';
       break;
     case 'no-turn':
       kind = 'bad';
-      msg = '\u2717 Sirf local network dikha, internet tak raasta nahi mila. WiFi/data check karo. '
-          + 'TURN relay bhi set nahi hai.';
+      msg = '\u2717 Only local network found, no path to the internet. Check your WiFi/data. '
+          + 'TURN relay is also not set up.';
       break;
     default:
       kind = 'bad';
-      msg = '\u2717 Koi raasta nahi mila \u2014 ye network WebRTC block kar raha hai. '
-          + 'Dusra network try karo, ya TURN relay set karwao.';
+      msg = '\u2717 No path found \u2014 this network is blocking WebRTC. '
+          + 'Try a different network, or set up a TURN relay.';
   }
   setNetCheckUI(kind, msg);
 }
@@ -853,8 +853,8 @@ function setNetCheckUI(state, msg) {
   if (btn) {
     btn.disabled = (state === 'running');
     btn.innerHTML = state === 'running'
-      ? '<span class="spinner-dark"></span> Check ho raha hai...'
-      : '\uD83D\uDCF6 Network Check Karo';
+      ? '<span class="spinner-dark"></span> Checking...'
+      : '\uD83D\uDCF6 Run Network Check';
   }
 }
 
@@ -919,7 +919,7 @@ function startHeartbeat() {
   }, HEARTBEAT_INTERVAL);
   heartbeatCheckInterval = setInterval(function() {
     if ((state === STATE.CALL_ACTIVE || state === STATE.RECORDING) && Date.now() - lastHeartbeat > HEARTBEAT_TIMEOUT) {
-      setStatus('\u26A0 Connection unstable — recording jaari hai', 'warning');
+      setStatus('\u26A0 Connection unstable — recording continues', 'warning');
     }
   }, HEARTBEAT_INTERVAL);
 }
@@ -1074,7 +1074,7 @@ function tryIceRestart() {
      relay once instead of burning all the attempts. */
   if (iceRestartAttempts >= 2 && haveTurn() && !forceRelay) {
     forceRelay = true;
-    setStatus('\u26A0 Direct raasta nahi bana \u2014 relay se try kar rahe hain...', 'warning');
+    setStatus('\u26A0 Direct connection failed \u2014 trying via relay...', 'warning');
     try {
       var pc0 = mediaConn.peerConnection;
       if (pc0.setConfiguration) pc0.setConfiguration({ iceServers: iceServers(true), iceTransportPolicy: 'relay' });
@@ -1278,13 +1278,13 @@ function updateTimer() {
   var dt = $('#durationText');
   if (dt) {
     if (elapsed < MIN_DURATION) {
-      dt.textContent = 'Minimum ' + Math.ceil(MIN_DURATION - elapsed) + 's aur record karo';
+      dt.textContent = 'Record at least ' + Math.ceil(MIN_DURATION - elapsed) + 's more';
       dt.style.color = '#64748b';
     } else if (elapsed <= MAX_DURATION) {
-      dt.textContent = '\u2713 Duration sahi hai \u2014 jab chaho stop karo';
+      dt.textContent = '\u2713 Duration is good \u2014 stop whenever you want';
       dt.style.color = '#16a34a';
     } else {
-      dt.textContent = '\u26A0 5 minute se zyada \u2014 stop karo';
+      dt.textContent = '\u26A0 Over 5 minutes \u2014 stop recording';
       dt.style.color = '#dc2626';
     }
   }
@@ -1324,7 +1324,7 @@ function analyzeRecording(samples, sampleRate) {
   if (duration >= MIN_DURATION && duration <= MAX_DURATION) {
     checks.push({ pass: true, label: 'Duration', detail: duration.toFixed(1) + 's (3-5 min \u2713)' });
   } else if (duration < MIN_DURATION) {
-    checks.push({ pass: false, label: 'Duration', detail: duration.toFixed(1) + 's \u2014 min 3 min chahiye' });
+    checks.push({ pass: false, label: 'Duration', detail: duration.toFixed(1) + 's \u2014 minimum 3 min required' });
   } else {
     checks.push({ pass: false, label: 'Duration', detail: duration.toFixed(1) + 's \u2014 max 5 min allowed' });
   }
@@ -1337,29 +1337,29 @@ function analyzeRecording(samples, sampleRate) {
   if (bleedResult) {
     if (bleedResult.verdict === 'bleed') {
       checks.push({ pass: false, label: 'Cross-channel Bleed',
-        detail: 'Doosre speaker ki awaaz is file mein hai (+' + bleedResult.db.toFixed(0) +
-                ' dB, uski awaaz tumhari se ' + Math.abs(bleedResult.ratioDb).toFixed(0) + ' dB dheemi) \u2014 headphone lagao' });
+        detail: 'Other speaker\'s voice found in this file (+' + bleedResult.db.toFixed(0) +
+                ' dB, their voice is ' + Math.abs(bleedResult.ratioDb).toFixed(0) + ' dB below yours) \u2014 use headphones' });
     } else {
       checks.push({ pass: true, label: 'Cross-channel Bleed',
-        detail: 'Measured \u2014 doosre speaker ki awaaz nahi mili (' + bleedResult.db.toFixed(0) + ' dB)' });
+        detail: 'Measured \u2014 no other speaker voice detected (' + bleedResult.db.toFixed(0) + ' dB)' });
     }
   } else {
-    checks.push({ pass: true, label: 'Cross-channel Bleed', detail: 'Naapa nahi ja saka \u2014 khud sun ke check karo' });
+    checks.push({ pass: true, label: 'Cross-channel Bleed', detail: 'Could not measure \u2014 listen and check manually' });
   }
 
   if (hpResult) {
     checks.push(hpResult.heard
-      ? { pass: false, label: 'Headphone Check', detail: 'Loudspeaker pe record hua \u2014 bleed ka khatra, sun ke verify karo' }
+      ? { pass: false, label: 'Headphone Check', detail: 'Recorded on loudspeaker \u2014 bleed risk, listen to verify' }
       : { pass: true,  label: 'Headphone Check', detail: 'Headphone par record hua \u2014 bleed safe' });
   } else {
-    checks.push({ pass: true, label: 'Headphone Check', detail: 'Check nahi chalaya gaya \u2014 bleed khud sun ke verify karo' });
+    checks.push({ pass: true, label: 'Headphone Check', detail: 'Check was not run \u2014 listen to verify for bleed' });
   }
 
   if (micProcessing.native === false) {
     checks.push({ pass: false, label: 'Native Sample Rate',
-      detail: 'Mic ne ' + micProcessing.rate + ' Hz diya \u2014 48 kHz tak resample hua, native nahi' });
+      detail: 'Mic output ' + micProcessing.rate + ' Hz \u2014 resampled to 48 kHz, not native' });
   } else if (micProcessing.native === true) {
-    checks.push({ pass: true, label: 'Native Sample Rate', detail: '48 kHz mic se seedha \u2014 koi resampling nahi' });
+    checks.push({ pass: true, label: 'Native Sample Rate', detail: '48 kHz direct from mic \u2014 no resampling' });
   }
 
   if (peakDb > -3) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 clipping risk!' });
@@ -1544,9 +1544,9 @@ function wavFileName() {
 
 function offerFileToPeer() {
   if (!wavBlob || myRole !== 'guest') return;
-  if (!conn || !conn.open) { setFtStatus('Call connected nahi hai \u2014 file bhej nahi sakte', 'error'); return; }
+  if (!conn || !conn.open) { setFtStatus('Call is not connected \u2014 cannot send file', 'error'); return; }
   if (ftSending) return;
-  setFtStatus('Host ko file bhejne ki taiyari...', 'info');
+  setFtStatus('Preparing to send file to host...', 'info');
   sendData({
     type: 'file-offer',
     name: wavFileName(),
@@ -1560,7 +1560,7 @@ async function onFileAccept() {
   if (myRole !== 'guest' || !wavBlob || ftSending) return;
   ftSending = true;
   ftAbort = false;
-  setFtStatus('File verify kar raha hu...', 'info');
+  setFtStatus('Verifying file...', 'info');
   var hash = await sha256Hex(wavBlob);
   sendData({
     type: 'file-meta',
@@ -1572,7 +1572,7 @@ async function onFileAccept() {
   });
   ftSendLoop(0).catch(function(e) {
     ftSending = false;
-    setFtStatus('Bhejne mein dikkat: ' + (e && e.message ? e.message : e), 'error');
+    setFtStatus('Error sending:' + (e && e.message ? e.message : e), 'error');
     sendData({ type: 'file-abort' });
   });
 }
@@ -1601,24 +1601,24 @@ async function ftSendLoop(offset) {
   var total = wavBlob.size;
   while (offset < total) {
     if (ftAbort) throw new Error('aborted');
-    if (!conn || !conn.open) throw new Error('call disconnect ho gayi');
+    if (!conn || !conn.open) throw new Error('call disconnected');
     await ftWaitForDrain();
     var end = Math.min(offset + FT_CHUNK, total);
     var buf = await wavBlob.slice(offset, end).arrayBuffer();
     conn.send(buf);
     offset = end;
-    setFtProgress(offset / total, 'Bhej raha hu');
+    setFtProgress(offset / total, 'Sending');
     /* yield so the UI stays responsive */
     if ((offset / FT_CHUNK) % 16 === 0) await new Promise(function(r){ setTimeout(r, 0); });
   }
   sendData({ type: 'file-done', size: total });
-  setFtStatus('File bhej di \u2014 host confirm kar raha hai...', 'info');
+  setFtStatus('File sent \u2014 waiting for host to confirm...', 'info');
 }
 
 function onFileAck() {
   ftSending = false;
   setFtProgress(1, 'Bhej diya');
-  setFtStatus('\u2713 Host ko file mil gayi \u2014 wahi dono upload karega', 'success');
+  setFtStatus('\u2713 Host received your file \u2014 they will upload both', 'success');
 }
 
 /* ---------- host: accept and receive ---------- */
@@ -1636,8 +1636,8 @@ function onFileOffer(msg) {
       speaker: sanitizeInput(msg.speaker || 'spk2'),
       lang: sanitizeInput(msg.lang || ''), received: 0, parts: []
     };
-    setFtStatus('Doosre speaker ki file aa rahi hai...', 'info');
-    setFtProgress(0, 'Le raha hu');
+    setFtStatus('Receiving the other speaker's file...', 'info');
+    setFtProgress(0, 'Receiving');
     sendData({ type: 'file-accept' });
   });
   return;
@@ -1656,14 +1656,14 @@ function fileRecvChunk(buf) {
   ftRecv.parts.push(buf);
   ftRecv.received += buf.byteLength;
   if (ftRecv.received > ftRecv.size + FT_CHUNK) { onFileAbort(); return; }
-  setFtProgress(ftRecv.received / ftRecv.size, 'Le raha hu');
+  setFtProgress(ftRecv.received / ftRecv.size, 'Receiving');
 }
 
 function onFileDone(msg) {
   if (!ftRecv) return;
   var expected = (msg && typeof msg.size === 'number') ? msg.size : ftRecv.size;
   if (ftRecv.received < expected) {
-    setFtStatus('File adhoori aayi \u2014 dobara bhejne ko bolo', 'error');
+    setFtStatus('File received incomplete \u2014 ask them to send again', 'error');
     ftRecv = null;
     return;
   }
@@ -1671,12 +1671,12 @@ function onFileDone(msg) {
   var expected = ftRecv.sha256 || null;
   var meta = { name: ftRecv.name, speaker: ftRecv.speaker };
   ftRecv = null;
-  setFtProgress(1, 'Verify ho raha hai');
-  setFtStatus('File aa gayi \u2014 verify kar raha hu...', 'info');
+  setFtProgress(1, 'Verifying');
+  setFtStatus('File received \u2014 verifying...', 'info');
 
   sha256Hex(assembled).then(function(got) {
     if (expected && got && got !== expected) {
-      setFtStatus('\u2717 File transfer mein kharabi \u2014 dobara bhejne ko bolo', 'error');
+      setFtStatus('\u2717 File transfer corrupted \u2014 ask them to send again', 'error');
       sendData({ type: 'file-abort' });
       return;
     }
@@ -1685,10 +1685,10 @@ function onFileDone(msg) {
     peerWavSpeaker = meta.speaker;
     peerWavVerified = !!(expected && got && got === expected);
     sendData({ type: 'file-ack' });
-    setFtProgress(1, 'Mil gaya');
+    setFtProgress(1, 'Received');
     setFtStatus(peerWavVerified
-      ? '\u2713 Dono speakers ki file tumhare paas hai \u2014 SHA-256 verified, byte-for-byte same'
-      : '\u2713 Dono speakers ki file tumhare paas hai', 'success');
+      ? '\u2713 Both speakers' files are with you \u2014 SHA-256 verified, byte-for-byte match'
+      : '\u2713 Both speakers' files are with you', 'success');
     renderPeerFileBox();
     updateHandoffButton();
   });
@@ -1698,7 +1698,7 @@ function onFileAbort() {
   ftRecv = null;
   ftSending = false;
   ftAbort = true;
-  setFtStatus('Transfer ruk gaya \u2014 dobara try karo', 'error');
+  setFtStatus('Transfer stopped \u2014 try again', 'error');
 }
 
 /* The data channel is reliable and ordered, so bytes cannot silently
@@ -1806,7 +1806,7 @@ async function offerDirectUpload(guestMeta) {
     if (!r || !r.ok || !r.id) return false;
     peerDriveConvId = convId;
     sendData({ type: 'upload-session', sid: r.id, convId: convId, name: name, size: guestMeta.size });
-    setFtStatus('Guest seedha Drive pe upload kar raha hai \u2014 relay nahi lagega', 'info');
+    setFtStatus('Guest is uploading directly to Drive \u2014 no relay needed', 'info');
     setFtProgress(0, 'Drive upload');
     return true;
   } catch(e) { return false; }
@@ -1817,11 +1817,11 @@ async function offerDirectUpload(guestMeta) {
 async function onUploadSession(msg) {
   if (myRole !== 'guest' || !wavBlob) return;
   if (!msg || typeof msg.sid !== 'string' || !/^[\w-]{8,64}$/.test(msg.sid)) return;
-  if (!apiUrl()) { setFtStatus('Server set nahi hai \u2014 peer transfer se bhejta hu', 'warning'); offerFileToPeer(); return; }
+  if (!apiUrl()) { setFtStatus('Server not configured \u2014 using peer transfer', 'warning'); offerFileToPeer(); return; }
   if (ddu) return;
   ddu = { sid: msg.sid, convId: String(msg.convId || ''), name: String(msg.name || '') };
 
-  setFtStatus('Apni file seedha Drive pe bhej raha hu (relay nahi lagega)...', 'info');
+  setFtStatus('Uploading your file directly to Drive (no relay needed)...', 'info');
   setFtProgress(0, 'Drive upload');
 
   var total = wavBlob.size, done = 0, fileId = '';
@@ -1847,7 +1847,7 @@ async function onUploadSession(msg) {
     }
   } catch(e) {
     ddu = null;
-    setFtStatus('Drive upload fail (' + e.message + ') \u2014 peer transfer try karo', 'error');
+    setFtStatus('Drive upload failed (' + e.message + ') \u2014 try peer transfer', 'error');
     var b = $('#ftSendBtn');
     if (b) { b.style.display = 'flex'; b.disabled = false; }
     return;
@@ -1856,8 +1856,8 @@ async function onUploadSession(msg) {
   sendData({ type: 'upload-done', fileId: fileId, convId: ddu.convId });
   setFtProgress(1, 'Drive upload');
   setFtStatus(fileId
-    ? '\u2713 Tumhari file Drive pe chadh gayi. Host ab dono annotate kar sakta hai.\nFile ID: ' + fileId
-    : '\u2713 Upload poora hua', 'success');
+    ? '\u2713 Your file has been uploaded to Drive. The host can now annotate both.\nFile ID: ' + fileId
+    : '\u2713 Upload complete', 'success');
 }
 
 /* ---------- host: record what the guest uploaded ---------- */
@@ -1868,7 +1868,7 @@ function onUploadDone(msg) {
   peerDriveFileId = msg.fileId;
   peerDriveConvId = String(msg.convId || peerDriveConvId || '');
   setFtProgress(1, 'Drive upload');
-  setFtStatus('\u2713 Doosre speaker ki file Drive pe pahunch gayi \u2014 peer transfer ki zaroorat nahi padi', 'success');
+  setFtStatus('\u2713 Other speaker's file has been uploaded to Drive \u2014 no peer transfer needed', 'success');
   renderPeerFileBox();
   updateHandoffButton();
 }
@@ -1900,10 +1900,10 @@ function renderPeerFileBox() {
     el.style.display = 'block';
     el.innerHTML =
       '<div class="info-row"><span>Speaker 1 (tum)</span><span>' + (wavBlob ? (wavBlob.size/1048576).toFixed(1) : '0') + ' MB</span></div>' +
-      '<div class="info-row"><span>Speaker 2</span><span style="color:var(--green)">Drive pe chadh chuki \u2713</span></div>' +
+      '<div class="info-row"><span>Speaker 2</span><span style="color:var(--green)">Uploaded to Drive \u2713</span></div>' +
       '<div class="info-row"><span>Conversation ID</span><span>' + (peerDriveConvId || '-') + '</span></div>';
     var h2 = $('#ftHint');
-    if (h2) h2.textContent = 'Speaker 2 ki file seedhe Drive pe gayi \u2014 relay data kharch nahi hua. Ab "Annotation Platform pe bhejo" dabao.';
+    if (h2) h2.textContent = 'Speaker 2's file went directly to Drive \u2014 no relay data used. Now press "Send to Annotation Platform".';
     return;
   }
   if (!peerWavBlob) return;
@@ -1913,7 +1913,7 @@ function renderPeerFileBox() {
     '<div class="info-row"><span>Speaker 2 (' + peerWavSpeaker + ')</span><span>' + (peerWavBlob.size/1048576).toFixed(1) + ' MB</span></div>' +
     (peerWavVerified ? '<div class="info-row"><span>Integrity</span><span style="color:var(--green)">SHA-256 verified \u2713</span></div>' : '');
   var note = $('#ftHint');
-  if (note) note.textContent = 'Dono files tumhare paas hain. Ab "Annotation Platform pe bhejo" dabao.';
+  if (note) note.textContent = 'Both files are with you. Now press "Send to Annotation Platform".';
 }
 
 /* Decide what the transfer card should show, each time the quality
@@ -1958,8 +1958,8 @@ function setupTransferCard() {
   if (myRole === 'guest') {
     if (btn) { btn.style.display = live ? 'flex' : 'none'; btn.disabled = false; }
     if (hint) hint.textContent = live
-      ? 'Annotation ke liye dono speakers ki file ek saath chahiye. Apni file host ko bhej do \u2014 wahi dono upload karega.'
-      : 'Call end ho chuki hai, file bhej nahi sakte. Apni WAV download karke host ko manually bhej do.';
+      ? 'Annotation needs both speakers\' files together. Send your file to the host \u2014 they will upload both.'
+      : 'Call has ended, cannot send file. Download your WAV and send it to the host manually.';
 
     /* On a relayed data channel the transfer is by far the most
        expensive thing in the whole call, so say so and let the guest
@@ -1969,9 +1969,9 @@ function setupTransferCard() {
       if (!warn) return;
       if (path === 'relay' && wavBlob) {
         warn.style.display = 'block';
-        warn.innerHTML = 'Ye call <strong>relay</strong> se chal rahi hai. File bhejne mein ~'
-          + estimateRelayMB(wavBlob.size) + ' MB relay data lagega aur time bhi.<br>'
-          + 'Sasta aur tez raasta: <strong>Download WAV</strong> dabao aur host ko WhatsApp se bhej do.';
+        warn.innerHTML = 'This call is using a <strong>relay</strong>. Sending the file will use ~'
+          + estimateRelayMB(wavBlob.size) + ' MB of relay data and take time.<br>'
+          + 'Cheaper and faster: press <strong>Download WAV</strong> and send it to the host via WhatsApp.';
         if (btn) btn.className = 'btn btn-outline';
       } else {
         warn.style.display = 'none';
@@ -1982,8 +1982,8 @@ function setupTransferCard() {
     if (btn) btn.style.display = 'none';
     if (peerWavBlob) { renderPeerFileBox(); }
     else if (hint) hint.textContent = live
-      ? 'Doosre speaker ke file bhejne ka intezaar... wo apni screen pe "Apni File Host Ko Bhejo" dabayega.'
-      : 'Call end ho chuki hai. Doosre speaker se uski WAV manually mangwa lo.';
+      ? 'Waiting for the other speaker to send their file... they will press "Send Your File to Host" on their screen.'
+      : 'Call has ended. Ask the other speaker to send their WAV manually.';
   }
 }
 
@@ -1997,7 +1997,7 @@ function setupConn(c) {
   conn.on('data', handleDataMessage);
   conn.on('close', function() {
     stopHeartbeat();
-    if (isRecording) setStatus('\u26A0 Peer disconnect \u2014 recording jaari hai', 'warning');
+    if (isRecording) setStatus('\u26A0 Peer disconnect \u2014 recording continues', 'warning');
   });
   conn.on('error', function() {});
 }
@@ -2010,12 +2010,12 @@ function setupMediaConn(call) {
     call.peerConnection.addEventListener('iceconnectionstatechange', function() {
       var iceState = call.peerConnection.iceConnectionState;
       if (iceState === 'disconnected') {
-        setStatus('\u26A0 Connection unstable — recovery ho rahi hai...', 'warning');
+        setStatus('\u26A0 Connection unstable — recovering...', 'warning');
       } else if (iceState === 'failed') {
         if (iceRestartAttempts < MAX_ICE_RESTARTS) {
           tryIceRestart();
         } else {
-          setStatus('\u26A0 Connection lost — tumhara recording safe hai', 'warning');
+          setStatus('\u26A0 Connection lost — your recording is safe', 'warning');
         }
       } else if (iceState === 'connected' || iceState === 'completed') {
         iceRestartAttempts = 0;
@@ -2023,7 +2023,7 @@ function setupMediaConn(call) {
         if (isRecording) {
           setStatus('\uD83D\uDD34 Recording...', 'recording');
         } else if (state === STATE.CALL_ACTIVE) {
-          setStatus('Connected \u2014 baat karo!', 'success');
+          setStatus('Connected \u2014 start talking!', 'success');
         }
       }
     });
@@ -2049,10 +2049,10 @@ function setupMediaConn(call) {
     onCallConnected();
   });
   call.on('close', function() {
-    if (isRecording) setStatus('\u26A0 Call dropped \u2014 tumhara recording safe hai', 'warning');
+    if (isRecording) setStatus('\u26A0 Call dropped \u2014 your recording is safe', 'warning');
   });
   call.on('error', function(e) {
-    setStatus('Call error \u2014 retry karo', 'error');
+    setStatus('Call error \u2014 please retry', 'error');
   });
 }
 
@@ -2064,7 +2064,7 @@ async function handleCreateRoom() {
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner-dark"></span> Creating...';
   setState(STATE.CONNECTING);
-  setStatus('Room bana raha hai...', 'info');
+  setStatus('Creating room...', 'info');
 
   getMic().then(function(stream) {
     localStream = stream;
@@ -2074,7 +2074,7 @@ async function handleCreateRoom() {
     var attempt = 0;
 
     function tryCreate() {
-      if (attempt >= 3) throw new Error('Room create nahi ho paya \u2014 retry karo');
+      if (attempt >= 3) throw new Error('Could not create room \u2014 please retry');
       roomCode = generateRoomCode();
       return initPeer(getRoomPeerId(roomCode)).then(function() {
         connected = true;
@@ -2147,11 +2147,11 @@ async function handleJoinRoom() {
       if (joinFailTimer) clearTimeout(joinFailTimer);
       joinFailTimer = setTimeout(function() {
         joinFailTimer = null;
-        failJoin('Room nahi mila \u2014 code check karo');
+        failJoin('Room not found \u2014 check the code');
       }, 20000);
     });
   }).catch(function(e) {
-    setStatus(e.message === 'ROOM_NOT_FOUND' ? 'Room nahi mila \u2014 code check karo' : e.message, 'error');
+    setStatus(e.message === 'ROOM_NOT_FOUND' ? 'Room not found \u2014 check the code' : e.message, 'error');
     setState(STATE.IDLE);
     btn.disabled = false;
     btn.innerHTML = '\uD83D\uDD17 Join';
@@ -2169,7 +2169,7 @@ function onCallConnected() {
   if (joinFailTimer) { clearTimeout(joinFailTimer); joinFailTimer = null; }
   setState(STATE.CALL_ACTIVE);
   showScreen('callScreen');
-  setStatus('Connected \u2014 baat karo!', 'success');
+  setStatus('Connected \u2014 start talking!', 'success');
   var crc = $('#callRoomCode');
   if (crc) crc.textContent = roomCode;
 
@@ -2188,7 +2188,7 @@ function onCallConnected() {
 function handleStartRecording() {
   if (isRecording || state !== STATE.CALL_ACTIVE) return;
   if (hpResult && hpResult.heard) {
-    if (!confirm('Loudspeaker detect hua hai.\n\nDoosre speaker ki awaaz tumhari file mein aa jayegi aur recording reject ho sakti hai.\n\nPhir bhi record karna hai?')) return;
+    if (!confirm('Loudspeaker detected.\n\nThe other speaker\'s voice will leak into your file and the recording may be rejected.\n\nRecord anyway?')) return;
   }
   sendData({ type: 'startRecording' });
   startRecordingLocal();
@@ -2197,7 +2197,7 @@ function handleStartRecording() {
 function startRecordingLocal() {
   if (isRecording) return;
   if (!localStream || localStream.getAudioTracks().every(function(t){return t.readyState==='ended'})) {
-    setStatus('Mic band ho gaya \u2014 reconnect karo', 'error');
+    setStatus('Mic stopped \u2014 please reconnect', 'error');
     return;
   }
   setState(STATE.RECORDING);
@@ -2255,7 +2255,7 @@ function showQualityCheck(analysis, samples) {
   if (ecb) {
     var live = !!(conn && conn.open);
     ecb.disabled = !live;
-    ecb.innerHTML = live ? '\uD83D\uDCF4 Call End Karo' : '\u2713 Call end ho gayi';
+    ecb.innerHTML = live ? '\uD83D\uDCF4 End Call' : '\u2713 Call ended';
     ecb.style.color = live ? '#fca5a5' : 'var(--text2)';
     ecb.style.borderColor = live ? 'rgba(239,68,68,0.3)' : 'rgba(99,102,241,0.12)';
   }
@@ -2266,9 +2266,9 @@ function showQualityCheck(analysis, samples) {
 
   var qnote = $('#qcCallNote');
   if (qnote) qnote.textContent = (conn && conn.open)
-    ? 'Call abhi bhi chal rahi hai \u2014 file download karne ke baad call end karo'
-    : 'Call end ho chuki hai. File abhi bhi download kar sakte ho.';
-  setStatus(analysis.allPass ? 'Quality check passed \u2713' : 'Quality issues \u2014 review karo', analysis.allPass ? 'success' : 'warning');
+    ? 'The call is still active \u2014 end the call after downloading your files'
+    : 'Call has ended. You can still download your files.';
+  setStatus(analysis.allPass ? 'Quality check passed \u2713' : 'Quality issues \u2014 please review', analysis.allPass ? 'success' : 'warning');
 
   var canvas = $('#qcWaveform');
   if (canvas) drawWaveform(canvas, samples, SAMPLE_RATE);
@@ -2298,7 +2298,7 @@ function showQualityCheck(analysis, samples) {
 
 /* ====== DOWNLOAD ====== */
 function downloadWAV() {
-  if (!wavBlob) { setStatus('WAV ready nahi hai', 'error'); return; }
+  if (!wavBlob) { setStatus('WAV not ready', 'error'); return; }
   try {
     var lang = localStorage.getItem('vc_language') || localStorage.getItem('aap_userLang') || 'unknown';
     var speaker = localStorage.getItem('vc_speakerName') || (myRole === 'host' ? 'spk1' : 'spk2');
@@ -2351,9 +2351,9 @@ function annotationPlatformURL() {
 }
 
 function goToAnnotationPlatform() {
-  if (!wavBlob) { setStatus('WAV ready nahi hai', 'error'); return; }
+  if (!wavBlob) { setStatus('WAV not ready', 'error'); return; }
   var btn = $('#uploadToAnnotateBtn');
-  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-dark"></span> Bhej raha hu...'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-dark"></span> Sending...'; }
 
   var lang = localStorage.getItem('vc_language') || localStorage.getItem('aap_userLang') || '';
   var me = localStorage.getItem('vc_speakerName') || (myRole === 'host' ? 'spk1' : 'spk2');
@@ -2372,12 +2372,12 @@ function goToAnnotationPlatform() {
   };
 
   handoffWrite(rec).then(function() {
-    setStatus('\u2713 Annotation platform khul raha hai...', 'success');
+    setStatus('\u2713 Opening annotation platform...', 'success');
     window.location.href = annotationPlatformURL();
   }).catch(function(e) {
     /* Fall back to the old behaviour so the user is never stuck. */
-    if (btn) { btn.disabled = false; btn.innerHTML = '\uD83D\uDCE4 Annotation Platform pe bhejo'; }
-    setStatus('Direct bhejna fail hua (' + e.message + ') \u2014 download kar raha hu', 'warning');
+    if (btn) { btn.disabled = false; btn.innerHTML = '\uD83D\uDCE4 Send to Annotation Platform'; }
+    setStatus('Direct upload failed (' + e.message + ') \u2014 downloading instead', 'warning');
     downloadWAV();
     setTimeout(function() { window.open(annotationPlatformURL(), '_blank'); }, 800);
   });
@@ -2402,15 +2402,15 @@ function handleEndCall() {
   var btn = $('#endCallBtn');
   if (btn) {
     btn.disabled = true;
-    btn.innerHTML = '\u2713 Call end ho gayi';
+    btn.innerHTML = '\u2713 Call ended';
     btn.style.color = 'var(--text2)';
     btn.style.borderColor = 'rgba(99,102,241,0.12)';
   }
   var rr = $('#reRecordBtn');
-  if (rr) { rr.disabled = true; rr.title = 'Call end ho chuki hai'; }
+  if (rr) { rr.disabled = true; rr.title = 'Call has ended'; }
   var note = $('#qcCallNote');
-  if (note) note.textContent = 'Call end ho gayi. File abhi bhi download kar sakte ho.';
-  setStatus('\uD83D\uDCF4 Call end \u2014 recording safe hai', 'success');
+  if (note) note.textContent = 'Call ended. You can still download your files.';
+  setStatus('\uD83D\uDCF4 Call ended \u2014 recording is safe', 'success');
 }
 
 function handleReRecord() {
@@ -2431,7 +2431,7 @@ function handleReRecord() {
   if (state === STATE.QUALITY_CHECK && conn && conn.open) {
     setState(STATE.CALL_ACTIVE);
     showScreen('callScreen');
-    setStatus('Ready \u2014 phir se record karo', 'info');
+    setStatus('Ready \u2014 record again', 'info');
     startNetStats();
   } else {
     fullCleanup();
@@ -2485,7 +2485,7 @@ function shareRoom() {
     navigator.share({ title: 'VoiceCapture Room', text: text, url: url }).catch(function(){});
   } else {
     navigator.clipboard.writeText(text).then(function() {
-      setStatus('Link copied \u2014 share karo', 'success');
+      setStatus('Link copied \u2014 share it', 'success');
     }).catch(function(){});
   }
 }
@@ -2503,7 +2503,7 @@ document.addEventListener('visibilitychange', function() {
 window.addEventListener('beforeunload', function(e) {
   if (isRecording || wavBlob) {
     e.preventDefault();
-    e.returnValue = 'Recording jaari hai \u2014 sach mein close karna hai?';
+    e.returnValue = 'Recording in progress \u2014 are you sure you want to close?';
   }
 });
 
@@ -2516,9 +2516,9 @@ window.addEventListener('online', function() {
 
 window.addEventListener('offline', function() {
   if (isRecording) {
-    setStatus('\u26A0 Offline — recording jaari hai, reconnect hoga jab net aaye', 'warning');
+    setStatus('\u26A0 Offline — recording continues, will reconnect when internet returns', 'warning');
   } else if (state !== STATE.IDLE) {
-    setStatus('\u26A0 Internet gaya — wapas aane pe reconnect hoga', 'warning');
+    setStatus('\u26A0 Internet lost — will reconnect when it returns', 'warning');
   }
 }, { passive: true });
 
@@ -2552,9 +2552,9 @@ function saveProfile() {
   if (age && validAges.indexOf(age) === -1) { setStatus('Invalid age range', 'error'); return; }
 
   if (!name) { setStatus('Speaker Name daalo', 'error'); $('#setupName').focus(); return; }
-  if (!lang) { setStatus('Language choose karo', 'error'); $('#setupLang').focus(); return; }
-  if (!gender) { setStatus('Gender select karo', 'error'); $('#setupGender').focus(); return; }
-  if (!age) { setStatus('Age range select karo', 'error'); $('#setupAge').focus(); return; }
+  if (!lang) { setStatus('Please choose a language', 'error'); $('#setupLang').focus(); return; }
+  if (!gender) { setStatus('Please select a gender', 'error'); $('#setupGender').focus(); return; }
+  if (!age) { setStatus('Please select an age range', 'error'); $('#setupAge').focus(); return; }
 
   localStorage.setItem('vc_speakerName', name);
   localStorage.setItem('vc_language', lang);
@@ -2592,7 +2592,7 @@ function showSetupScreen() {
   if (s) $('#setupState').value = s;
 
   showScreen('setupScreen');
-  setStatus('Profile setup karo', 'info');
+  setStatus('Set up your profile', 'info');
 }
 
 function updateProfileChip() {
