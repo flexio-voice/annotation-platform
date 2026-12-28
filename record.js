@@ -687,6 +687,14 @@ function micProcessingLabel() {
 const HP_FREQ = 3150;        // above most room noise, well inside phone-speaker range
 const HP_TONE_MS = 900;
 const HP_RATIO_DB = 12;      // tone must rise this much over baseline to count as heard
+/* ...and it must arrive LOUD. The tone plays at gain 0.25, which reads
+   HP_REF_DB in the analyser when coupled directly. A loudspeaker hands
+   it to the mic only 10-30 dB down; the small leak from wired or closed
+   headphones arrives 45-70 dB down and does not hurt the file. Without
+   this, a sensitive mic next to headphones was called "loudspeaker". */
+const HP_TONE_GAIN = 0.25;
+const HP_REF_DB = -26.4;     // measured: analyser peak for HP_TONE_GAIN, fftSize 4096
+const HP_COUPLING_MAX_DB = 40;
 
 let hpResult = null;         // { heard:bool, deltaDb:number } | null
 let hpRunning = false;
@@ -714,6 +722,7 @@ function hpMeasureDb(analyser, freqHz, sampleRate, buf) {
     if (centre - k >= 0 && isFinite(buf[centre - k])) side.push(buf[centre - k]);
     if (centre + k < buf.length && isFinite(buf[centre + k])) side.push(buf[centre + k]);
   }
+  hpMeasureDb.peak = best;
   if (!side.length || !isFinite(best)) return best;
   side.sort(function(a, b){ return a - b; });
   return best - side[Math.floor(side.length / 2)];
@@ -721,13 +730,15 @@ function hpMeasureDb(analyser, freqHz, sampleRate, buf) {
 
 function hpAverage(analyser, sampleRate, buf, ms) {
   return new Promise(function(resolve) {
-    var vals = [];
+    var vals = [], peaks = [];
     var t = setInterval(function() {
       var v = hpMeasureDb(analyser, HP_FREQ, sampleRate, buf);
-      if (isFinite(v)) vals.push(v);
+      if (isFinite(v)) { vals.push(v); if (isFinite(hpMeasureDb.peak)) peaks.push(hpMeasureDb.peak); }
     }, 40);
     setTimeout(function() {
       clearInterval(t);
+      peaks.sort(function(a, b){ return a - b; });
+      hpAverage.peak = peaks.length ? peaks[Math.floor(peaks.length * 0.5)] : -Infinity;
       if (!vals.length) { resolve(null); return; }
       vals.sort(function(a, b){ return a - b; });
       resolve(vals[Math.floor(vals.length * 0.5)]);   // median: a steady tone holds, speech bursts don't
@@ -756,12 +767,13 @@ async function runHeadphoneCheck() {
     osc = ctx.createOscillator();
     gain = ctx.createGain();
     osc.frequency.value = HP_FREQ;
-    gain.gain.value = 0.25;
+    gain.gain.value = HP_TONE_GAIN;
     osc.connect(gain); gain.connect(ctx.destination);
     osc.start();
 
     await new Promise(function(r){ setTimeout(r, 400); });   // let it reach the speaker (Bluetooth adds 150-300 ms)
     var during = await hpAverage(analyser, ctx.sampleRate, buf, HP_TONE_MS);
+    var duringPeak = hpAverage.peak;
 
     try { osc.stop(); } catch(e) {}
 
@@ -770,11 +782,15 @@ async function runHeadphoneCheck() {
       setHpUI('unknown', 'Test did not complete — check headphones yourself');
     } else {
       var delta = during - baseline;
-      hpResult = { heard: delta >= HP_RATIO_DB, deltaDb: delta };
+      var coupling = HP_REF_DB - duringPeak;          // how far down the tone reached the mic
+      var reached = delta >= HP_RATIO_DB;
+      hpResult = { heard: reached && coupling < HP_COUPLING_MAX_DB, deltaDb: delta, couplingDb: coupling };
       if (hpResult.heard) {
-        setHpUI('bad', 'Loudspeaker detected (' + fmtDb(delta) + ') \u2014 the other person\'s voice will leak into your mic. Use headphones.');
+        setHpUI('bad', 'Loudspeaker detected (sound reaches the mic only ' + Math.max(0, coupling).toFixed(0) + ' dB down) \u2014 the other person\'s voice will leak into your mic. Use earphones.');
+      } else if (reached) {
+        setHpUI('good', 'Earphones OK \u2014 only a tiny leak (' + coupling.toFixed(0) + ' dB down)');
       } else {
-        setHpUI('good', 'Headphone detected \u2014 no bleed risk (' + fmtDb(delta) + ')');
+        setHpUI('good', 'Earphones OK \u2014 no leak');
       }
     }
   } catch(e) {
