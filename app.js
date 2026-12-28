@@ -603,6 +603,9 @@ function levels(x){const h=Math.round(FR*rules.rate),n=Math.floor(x.length/h),db
 /* ====== UPLOAD PAGE ====== */
 function initUpload(){
   resetAudio();uploadedFileIds={};currentConvId=null;
+  /* nothing from the previous conversation may reach this upload: a leftover
+     Speaker 2 used to count as "both files loaded" */
+  spk=[null,null];preUploadedSpk2={fileId:'',convId:''};$('#f0').value='';$('#f1').value='';
   meta={conv:{language:userLanguage,dialect:'',id:'',topic:'',date:new Date().toISOString().slice(0,10),format:FORMATS[0],annotator:currentUser.userId},spk:[{country:'India'},{country:'India'}],ok:{}};
   updateUploadSteps(0);
   $('#ruleText').textContent=`Accepted: ${rules.rate/1000} kHz, ${rules.bits}-bit, ${rules.channels===1?'mono':rules.channels+' ch'} WAV, ${rules.minDur/60}-${rules.maxDur/60} min`;
@@ -843,6 +846,55 @@ $('#applyOff').onclick=()=>{if(confirm('This will rebuild all cuts. Continue?'))
 const b64=u=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result.split(',')[1]);f.readAsDataURL(new Blob([u]))});
 const CHUNK=4*1024*1024;
 
+/* Is this ID already used? Checks the exact ID and its upper/lower-case forms. */
+async function idTaken(id){
+  const forms=[...new Set([id,id.toUpperCase(),id.toLowerCase()])];
+  for(const f of forms){
+    try{const r=await api({action:'getConversation',userId:currentUser.userId,convId:f},2);
+      if(r&&r.conversation)return{convId:f,status:r.conversation.status,annotatorId:r.conversation.annotatorId}}
+    catch(e){if(!/not found/i.test(e.message))throw e}
+  }
+  return null}
+/* Typed work saved in this browser under ANOTHER ID for these very same
+   audio files (e.g. typed under a wrong ID): offer to carry it to this ID. */
+async function sameAudio(a,b){
+  if(!a||!b||a.size!==b.size)return false;
+  /* same length is not enough: compare real samples at three places */
+  for(const p of [0.1,0.5,0.9]){const o=Math.floor(a.size*p),n=65536;
+    const x=new Uint8Array(await a.slice(o,o+n).arrayBuffer()),y=new Uint8Array(await b.slice(o,o+n).arrayBuffer());
+    for(let i=0;i<x.length;i++)if(x[i]!==y[i])return false}
+  return true}
+/* Is the audio this browser holds for that ID the audio loaded right now? null = none held */
+async function cachedAudioMatches(id){
+  const a0=await audioCacheGet(id,0),a1=await audioCacheGet(id,1);
+  if(!a0&&!a1)return null;
+  const f=k=>spk[k]&&!spk[k].silent?spk[k].file:null;
+  if(!await sameAudio(a0,f(0)))return false;
+  return f(1)?await sameAudio(a1,f(1)):!a1}
+async function audioCacheDrop(id){
+  const d=await audioDb();if(!d)return;
+  await new Promise(res=>{try{const tx=d.transaction(AUDIO_STORE,'readwrite'),st=tx.objectStore(AUDIO_STORE);
+    st.delete(id+'|0');st.delete(id+'|1');tx.oncomplete=tx.onerror=tx.onabort=()=>res()}catch(e){res()}});
+  d.close()}
+async function offerDraftMove(newId){
+  if(restoreLocal(newId)){
+    /* typing kept under this ID but for a different recording: set it aside, never mix it in */
+    if(await cachedAudioMatches(newId)===false){
+      localStorage.setItem('aap_old:'+draftKey(newId)+':'+Date.now(),localStorage.getItem(draftKey(newId)));
+      localStorage.removeItem(draftKey(newId))}
+    else return}
+  const pre=draftKey(''),ids=[];
+  for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k&&k.startsWith(pre))ids.push(k.slice(pre.length))}
+  for(const oldId of ids){
+    if(oldId===newId||await cachedAudioMatches(oldId)!==true)continue;
+    if(!confirm(`Your typed work for these same audio files is saved in this browser under "${oldId}".\n\nMove it to "${newId}"?`))return;
+    /* a real move: leaving it behind would put this text and audio back into
+       the other conversation the next time that one is opened here */
+    localStorage.setItem(draftKey(newId),localStorage.getItem(draftKey(oldId)));
+    localStorage.removeItem(draftKey(oldId));await audioCacheDrop(oldId);
+    return}
+  }
+
 $('#uploadDriveBtn').onclick=async()=>{
   const c=meta.conv;
   if(!c.language){$('#uploadMsg').textContent='Please select a language';$('#uploadMsg').className='bad';return}
@@ -855,6 +907,15 @@ $('#uploadDriveBtn').onclick=async()=>{
   updateUploadSteps(3);
   $('#uploadDriveBtn').disabled=true;$('#uploadProg').style.display='';$('#uploadMsg').className='';
   try{
+    /* One ID = one conversation. Uploading a different recording under an
+       existing ID silently replaced that conversation's speakers/status and
+       later overwrote its annotation. Refuse it here. */
+    $('#uploadMsg').textContent='Checking the Conversation ID...';
+    const dup=await idTaken(c.id);
+    if(dup){$('#uploadMsg').className='bad';
+      $('#uploadMsg').textContent=`⛔ Conversation ID "${dup.convId}" already exists (status: ${dup.status||'?'}, annotator: ${dup.annotatorId||'?'}). Every recording needs its own ID — check the real ID of this recording and type that.`;
+      updateUploadSteps(2);$('#uploadDriveBtn').disabled=false;$('#uploadProg').style.display='none';return}
+    await offerDraftMove(c.id);
     const files=[[c.id+'_spk1.wav',new Uint8Array(await spk[0].file.arrayBuffer())]];
     if(!soloMode&&spk[1]&&spk[1].file)files.push([c.id+'_spk2.wav',new Uint8Array(await spk[1].file.arrayBuffer())]);
     if(preUploadedSpk2.fileId&&preUploadedSpk2.convId===c.id){
@@ -894,11 +955,21 @@ async function openAnnotation(convId){
   currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
   $('#annotateTitle').textContent='Annotate: '+convId;$('#annotateStatus').textContent='Loading...';
   if(spk[0]&&spk[1]&&meta.conv.id===convId&&!(soloMode&&spk[1]&&!spk[1].silent)){
-    $('#annotateStatus').textContent='Audio loaded. Start annotating below.';$('#annotateStatus').className='ok';
+    /* work saved in this browser for this ID (re-upload after a loss, or moved from a wrong ID) */
+    const draft=restoreLocal(convId);
+    if(draft&&draft.segs&&draft.segs.length){segs=draft.segs;if(draft.ok)meta.ok=draft.ok;
+      /* cuts were made with this offset, so use the same one */
+      if(draft.offset!=null&&+draft.offset!==+$('#offset').value){$('#offset').value=draft.offset;applyOffset(true)}
+      saveLocal()}
+    $('#annotateStatus').textContent=draft?'✓ Audio loaded — your saved work is back.':'Audio loaded. Start annotating below.';$('#annotateStatus').className='ok';
     setupAnnotateWorkspace();return}
   try{
     /* start clean: nothing from a previously opened conversation carries over */
-    au.pause();spk=[null,null];segs=[];cur=0;meta.ok={};
+    resetAudio();spk=[null,null];cur=0;meta.ok={};
+    for(const id of ['editors','cutList','segBar','checks'])$('#'+id).innerHTML='';
+    if($('#offset'))$('#offset').value=0;
+    $('#segInfo').textContent='';$('#timeDisplay').textContent='0:00.0 / 0:00.0';$('#submitAnnotation').disabled=true;
+    {const w=$('#wave');w.width=w.width}
     const r=await api({action:'getConversation',userId:currentUser.userId,convId});
     if(currentConvId!==convId)return;
     meta.conv={...r.conversation,id:convId,language:r.conversation.language};
@@ -924,15 +995,24 @@ async function openAnnotation(convId){
       if(ann.annotation){
         if(ann.annotation.segments)segs=ann.annotation.segments.map(s=>({
           start:s.start,checked:true,
-          spk:s.speakers?s.speakers.map(d=>({emo:d.emotion||'',text:d.text||'',norm:d.normalised||''})):[{emo:'',text:'',norm:''},{emo:'',text:'',norm:''}]
+          /* a speaker with no text is left out of the saved record, so place
+             each one by its speaker number, never by its position */
+          spk:[1,2].map(n=>{const d=(s.speakers||[]).find(x=>+x.speaker===n)||{};
+            return{emo:d.emotion||'',text:d.text||'',norm:d.normalised||''}})
         }));
+        /* the cuts were made with this alignment */
+        if($('#offset'))$('#offset').value=+ann.annotation.speaker2StartOffsetSec||0;
         if(ann.annotation.confirmations)meta.ok=ann.annotation.confirmations;
       }
     }
-    $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio file'+(soloMode?'':'s')+' to begin</b><p style="margin:4px 0">Download the WAV '+(soloMode?'file':'files')+' from Google Drive (links were shared when uploaded), then load '+(soloMode?'it':'them')+' here.'+(soloMode?' This conversation was recorded with a single speaker.':'')+'</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div>'+(soloMode?'':'<div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div>')+'</div>';
-    const af0=$('#af0'),af1=$('#af1');
-    if(af0)af0.onchange=e=>{loadAudioForAnnotate(0,e.target.files[0])};
-    if(af1)af1.onchange=e=>{loadAudioForAnnotate(1,e.target.files[0])};
+    $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio file'+(soloMode?'':'s')+' to begin</b><p style="margin:4px 0">The audio is not saved in this browser yet. <b>1.</b> Download '+(soloMode?'the file':'both files')+' below. <b>2.</b> Choose '+(soloMode?'it':'them')+' here. You only do this once on this computer.'+(soloMode?' This conversation was recorded with a single speaker.':'')+'</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div>'+(soloMode?'':'<div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div>')+'</div>';
+    [0,1].forEach(k=>{const inp=$('#af'+k);if(!inp)return;
+      inp.onchange=e=>{const f=e.target.files[0];if(!f)return;
+        const why=wrongFile(f.name,convId,k);if(why){alert(why);e.target.value='';return}
+        loadAudioForAnnotate(k,f)};
+      const url=r.audioUrls&&r.audioUrls['spk'+(k+1)];
+      if(url&&/^https:\/\//.test(url))inp.parentElement.insertBefore(
+        el('a',{href:url,target:'_blank',rel:'noopener',className:'btn',id:'dl'+k,style:'margin:4px 0 8px;display:inline-flex',textContent:'⬇ Download Speaker '+(k+1)}),inp)});
     /* work typed since the last Save Draft (kept on every edit) */
     const draft=(meta.conv.status==='Approved')?null:restoreLocal(convId);
     if(draft){segs=draft.segs;if(draft.ok)meta.ok=draft.ok}
@@ -946,6 +1026,20 @@ async function openAnnotation(convId){
       if(c1)await loadAudioForAnnotate(1,c1);
     }
   }catch(e){$('#annotateStatus').textContent='Error: '+e.message;$('#annotateStatus').className='bad'}}
+
+/* Files from Drive are named <conversation>_spk1.wav / _spk2.wav, so a swapped
+   or wrong file can be caught by name. Other names are let through. */
+function wrongFile(name,convId,k){
+  const m=/^(.+)_spk([12])(?:\s*\(\d+\))?\.wav$/i.exec(name);if(!m)return '';
+  if(m[1].toLowerCase()!==String(convId).toLowerCase())return `This file belongs to "${m[1]}", but "${convId}" is open. Choose the file of ${convId}.`;
+  if(+m[2]!==k+1)return `This is the Speaker ${m[2]} file. Choose it in the Speaker ${m[2]} box.`;
+  return ''}
+/* Play pressed with no audio in the page: say so instead of doing nothing */
+function audioReady(){
+  if(spk[0]&&spk[1]&&total)return true;
+  alert('Audio is not loaded yet. At the top of this page, download the audio and choose the file'+(soloMode?'':'s')+' first.');
+  const b=$('#af0');if(b)b.scrollIntoView({block:'center'});
+  return false}
 
 async function loadAudioForAnnotate(k,file){
   if(!file)return;
@@ -1031,7 +1125,7 @@ function tick(){if(stopAt!==null&&au.currentTime>=stopAt){au.pause();stopAt=null
   if($('#pg-annotate').style.display!=='none')drawWave();if(!au.paused)requestAnimationFrame(tick)}
 au.onplay=tick;au.onseeked=au.onpause=()=>{if(au.paused)tick()};
 
-$('#playPause').onclick=()=>{stopAt=null;au.paused?au.play():au.pause()};
+$('#playPause').onclick=()=>{if(!audioReady())return;stopAt=null;au.paused?au.play():au.pause()};
 $('#backBtn').onclick=()=>{au.currentTime=Math.max(0,au.currentTime-2)};
 
 /* ====== CUTS ====== */
@@ -1085,7 +1179,7 @@ $('#cutHereBtn').onclick=()=>{
   addCut(snapped)};
 $('#delCutBtn').onclick=()=>{let i=segs.length-1;while(i>0&&segs[i].start>au.currentTime)i--;removeCut(i)};
 
-function playSeg(){if(!segs.length)return;if(!au.paused){au.pause();return}const s=segs[cur].start,e=end(cur);
+function playSeg(){if(!audioReady()||!segs.length)return;if(!au.paused){au.pause();return}const s=segs[cur].start,e=end(cur);
   if(au.currentTime<s||au.currentTime>=e-.05)au.currentTime=s;stopAt=e;au.play()}
 $('#segPlayBtn').onclick=playSeg;
 $('#prevSeg').onclick=()=>goSeg(cur-1);$('#nextSeg').onclick=()=>goSeg(cur+1);
