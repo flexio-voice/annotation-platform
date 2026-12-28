@@ -358,6 +358,7 @@ function failJoin(msg) {
   if (localStream) {
     try { localStream.getTracks().forEach(function(t){ t.stop(); }); } catch(e) {}
     localStream = null;
+    stopCallTrack();
   }
   destroyPeer();
   showScreen('homeScreen');
@@ -616,7 +617,35 @@ function readMicProcessing(stream, tier) {
     micProcessing.rate = (typeof s.sampleRate === 'number') ? s.sampleRate : null;
     micProcessing.native = (micProcessing.rate === null) ? null : (micProcessing.rate === SAMPLE_RATE);
   } catch(e) {}
+  detectBluetooth(stream);
   return micProcessing;
+}
+
+/* Bluetooth earbuds/neckbands: their mic sits millimetres from their own
+   speaker, and with echo cancellation off (raw audio) the other person's
+   voice goes straight back to them as echo. On Android the BT mic also runs
+   in call mode at 8-16 kHz. Detect it from device labels and warn loudly. */
+const BT_RE = /bluetooth|airpods|\bbuds?\b|neckband|hands-?free|\bbt\b|\bhfp\b|wireless|tws/i;
+let btDetected = false;
+function detectBluetooth(stream) {
+  var labels = [];
+  try { var t = stream && stream.getAudioTracks()[0]; if (t && t.label) labels.push(t.label); } catch(e) {}
+  var done = function() {
+    btDetected = labels.some(function(l){ return BT_RE.test(l); });
+    updateRecButtonWarning();
+  };
+  try {
+    navigator.mediaDevices.enumerateDevices().then(function(ds) {
+      var t = stream && stream.getAudioTracks()[0];
+      var id = t && t.getSettings ? t.getSettings().deviceId : null;
+      ds.forEach(function(d) {
+        if (d.kind !== 'audioinput' || !d.label) return;
+        /* the device actually in use, or the system default when it is a BT one */
+        if ((id && d.deviceId === id) || d.deviceId === 'default' || d.deviceId === 'communications') labels.push(d.label);
+      });
+      done();
+    }).catch(done);
+  } catch(e) { done(); }
 }
 
 function micProcessingLabel() {
@@ -708,7 +737,7 @@ async function runHeadphoneCheck() {
     osc.connect(gain); gain.connect(ctx.destination);
     osc.start();
 
-    await new Promise(function(r){ setTimeout(r, 120); });   // let it reach the speaker
+    await new Promise(function(r){ setTimeout(r, 400); });   // let it reach the speaker (Bluetooth adds 150-300 ms)
     var during = await hpAverage(analyser, ctx.sampleRate, buf, HP_TONE_MS);
 
     try { osc.stop(); } catch(e) {}
@@ -758,8 +787,17 @@ function setHpUI(state, msg) {
 function updateRecButtonWarning() {
   var warn = $('#hpRecWarn');
   if (!warn) return;
-  if (hpResult && hpResult.heard) {
+  if (btDetected && callEcState === 'unsupported') {
     warn.style.display = 'block';
+    warn.style.color = 'var(--red)';
+    warn.textContent = '\u26A0 Bluetooth earphone detected and echo control is not available on this device \u2014 the other person may hear echo. Wired earphones are safer here.';
+  } else if (btDetected) {
+    warn.style.display = 'block';
+    warn.style.color = 'var(--text2)';
+    warn.textContent = '\uD83C\uDFA7 Bluetooth earphone detected \u2014 echo control is ON for the call. Your recording stays raw.';
+  } else if (hpResult && hpResult.heard) {
+    warn.style.display = 'block';
+    warn.style.color = '';
     warn.textContent = '\u26A0 You are on loudspeaker \u2014 the other person\'s voice will leak into your file and the recording may be rejected.';
   } else {
     warn.style.display = 'none';
@@ -1516,7 +1554,11 @@ function analyzeRecording(samples, sampleRate) {
     checks.push({ pass: true, label: 'Cross-channel Bleed', detail: 'Could not measure \u2014 listen and check manually' });
   }
 
-  if (hpResult) {
+  if (btDetected) {
+    checks.push(callEcState === 'on'
+      ? { pass: true,  label: 'Headphone Check', detail: 'Bluetooth earphones \u2014 call echo control was on, file is raw. Listen once for echo.' }
+      : { pass: false, label: 'Headphone Check', detail: 'Bluetooth earphones without echo control \u2014 listen for echo before sending' });
+  } else if (hpResult) {
     checks.push(hpResult.heard
       ? { pass: false, label: 'Headphone Check', detail: 'Recorded on loudspeaker \u2014 bleed risk, listen to verify' }
       : { pass: true,  label: 'Headphone Check', detail: 'Recorded on headphones \u2014 no bleed risk' });
@@ -2189,9 +2231,68 @@ function setupConn(c) {
   conn.on('error', function() {});
 }
 
+/* ============================================================
+   CALL-PATH ECHO CONTROL
+   The file must stay raw, so the recording mic (localStream) has echo
+   cancellation OFF. But with Bluetooth earbuds/neckbands or a loudspeaker
+   the other person then hears their own voice back. So we open the same
+   mic a second time WITH echo cancellation and send only that track over
+   the call. The recorder keeps reading the raw track.
+   Safety: skipped on iOS (opening a second mic mutes the first), and
+   abandoned unless the raw track is verified untouched and still live.
+   ============================================================ */
+let callTrack = null;          // echo-cancelled track sent to the other person
+let callEcState = 'off';       // 'off' | 'pending' | 'on' | 'unsupported'
+function isIOSDevice() {
+  var ua = navigator.userAgent || '';
+  return /iPad|iPhone|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+function rawTrackOk(raw) {
+  if (!raw || raw.readyState !== 'live' || raw.muted) return false;
+  var rs = raw.getSettings ? raw.getSettings() : {};
+  return rs.echoCancellation !== true;   // must still be unprocessed
+}
+async function setupCallEchoControl() {
+  if (callTrack || callEcState === 'pending' || !localStream) return;
+  if (isIOSDevice() || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { callEcState = 'unsupported'; return; }
+  var raw = localStream.getAudioTracks()[0];
+  if (!raw) return;
+  callEcState = 'pending';
+  var owner = localStream, s = null;
+  var bail = function() {
+    if (s) s.getTracks().forEach(function(t){ try { t.stop(); } catch(e) {} });
+    callEcState = 'unsupported'; updateRecButtonWarning();
+  };
+  try {
+    var rs = raw.getSettings ? raw.getSettings() : {};
+    var a = { echoCancellation: true, noiseSuppression: false, autoGainControl: false };
+    if (rs.deviceId) a.deviceId = { exact: rs.deviceId };
+    s = await navigator.mediaDevices.getUserMedia({ audio: a });
+    var t = s.getAudioTracks()[0];
+    var ts = (t && t.getSettings) ? t.getSettings() : {};
+    if (!t || ts.echoCancellation !== true || !rawTrackOk(raw)) return bail();
+    await new Promise(function(r){ setTimeout(r, 700); });
+    if (localStream !== owner || t.readyState !== 'live' || !rawTrackOk(raw)) return bail();
+    callTrack = t; callEcState = 'on';
+    applyCallTrack(mediaConn);
+    updateRecButtonWarning();
+  } catch(e) { bail(); }
+}
+function applyCallTrack(call) {
+  if (!callTrack || !call || !call.peerConnection || !call.peerConnection.getSenders) return;
+  call.peerConnection.getSenders().forEach(function(snd) {
+    if (snd.track && snd.track.kind === 'audio' && snd.track !== callTrack) snd.replaceTrack(callTrack).catch(function(){});
+  });
+}
+function stopCallTrack() {
+  if (callTrack) { try { callTrack.stop(); } catch(e) {} }
+  callTrack = null; callEcState = 'off';
+}
+
 function setupMediaConn(call) {
   if (mediaConn && mediaConn !== call) { try { mediaConn.close(); } catch(e) {} }
   mediaConn = call;
+  applyCallTrack(call);
 
   // Monitor ICE connection state for resilience
   if (call.peerConnection) {
@@ -2219,6 +2320,7 @@ function setupMediaConn(call) {
 
   call.on('stream', function(remote) {
     remoteStream = remote;
+    applyCallTrack(call);
     var audio = $('#remoteAudio');
     if (audio) {
       audio.srcObject = remote;
@@ -2258,6 +2360,7 @@ async function handleCreateRoom(resumeCode) {
   getMic().then(function(stream) {
     localStream = stream;
     startMeter(localStream);
+    setupCallEchoControl();
 
     var connected = false;
     var attempt = 0;
@@ -2296,7 +2399,7 @@ async function handleCreateRoom(resumeCode) {
     btn.disabled = false;
     btn.innerHTML = '\uD83D\uDCDE Create Room';
     stopMeter();
-    if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
+    if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; } stopCallTrack();
     destroyPeer();
     if (resumedSession) {
       /* Losing the code here is the whole failure this resume exists to
@@ -2351,6 +2454,7 @@ async function handleJoinRoom(resumeCode) {
   getMic().then(function(stream) {
     localStream = stream;
     startMeter(localStream);
+    setupCallEchoControl();
 
     roomCode = code;
     myRole = 'guest';
@@ -2375,7 +2479,7 @@ async function handleJoinRoom(resumeCode) {
     btn.disabled = false;
     btn.innerHTML = '\uD83D\uDD17 Join';
     stopMeter();
-    if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
+    if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; } stopCallTrack();
     destroyPeer();
     sessionClear();
     if (resumedSession) { resumedSession = false; showScreen('homeScreen'); }
@@ -2974,7 +3078,7 @@ function fullCleanup() {
   stopPlayback();
   stopHeartbeat();
   stopNetStats();
-  if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; }
+  if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; } stopCallTrack();
   remoteStream = null;
   destroyPeer();
   sessionClear();
