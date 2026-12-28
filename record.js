@@ -958,7 +958,7 @@ function mySetupItems() {
   else items.push({ key: 'hp', state: 'ok', text: 'Earphones OK' });
   var b = liveBleed.state;
   if (b === 'ok') items.push({ key: 'leak', state: 'ok', text: 'No leak \u2014 ' + other + '\u2019s voice is not reaching this mic' });
-  else if (b === 'warn') items.push({ key: 'leak', state: 'ok', text: 'Faint leak only \u2014 keep the volume low' });
+  else if (b === 'warn') items.push({ key: 'leak', state: 'ok', text: liveBleed.heard >= 20 ? 'Leak could not be measured clearly \u2014 keep the volume low' : 'Faint leak only \u2014 keep the volume low' });
   else if (b === 'bad') items.push({ key: 'leak', state: 'bad', text: other + '\u2019s voice is reaching this mic \u2014 use wired earphones and lower the volume' });
   else items.push({ key: 'leak', state: 'wait', text: 'Leak check: both of you say a few sentences' });
   return items;
@@ -975,6 +975,8 @@ function sanitizePeerSetup(d) {
   return out;
 }
 function onPeerSetup(d) {
+  onPeerAudio(d);
+  if (d.redialOnly === true) return;
   var before = peerSetup && peerSetup.qcBleed;
   peerSetup = sanitizePeerSetup(d); renderSetupGate();
   if (peerSetup.qcBleed !== before) updateHandoffButton();
@@ -982,7 +984,8 @@ function onPeerSetup(d) {
 function broadcastSetup() {
   var items = mySetupItems();
   sendData({ type: 'setup', ready: itemsReady(items), items: items,
-             qcBleed: bleedResult ? bleedResult.verdict : null });
+             qcBleed: bleedResult ? bleedResult.verdict : null,
+             talk: !!(ca && Date.now() - ca.lastTalk < 1500), noAudio: !!(ca && ca.noAudio) });
 }
 function peerItems() {
   if (peerSetup && Date.now() - peerSetup.ts < 12000) return peerSetup.items;
@@ -1025,6 +1028,11 @@ function renderSetupGate() {
   mine.forEach(function(it) { gateRow(e, it); });
   var b = document.createElement('div'); b.style.fontWeight = '600'; b.style.marginTop = '6px'; b.textContent = other; e.appendChild(b);
   theirs.forEach(function(it) { gateRow(e, it); });
+  var snd = callAudioLines();
+  if (snd.length) {
+    var c = document.createElement('div'); c.style.fontWeight = '600'; c.style.marginTop = '6px'; c.textContent = 'Call sound'; e.appendChild(c);
+    snd.forEach(function(it) { gateRow(e, it); });
+  }
   e.style.display = gateOff() ? 'none' : 'block';
   var btn = $('#recBtn');
   if (btn && myRole === 'host' && !isRecording) {
@@ -1107,7 +1115,7 @@ function startLiveBleed() {
     meterCtx.createMediaStreamSource(remoteStream).connect(ra);
     var bl = new Float32Array(2048), br = new Float32Array(2048);
     var rms = function(b) { var s = 0; for (var i = 0; i < b.length; i++) s += b[i] * b[i]; return Math.sqrt(s / b.length); };
-    liveBleed.loc = []; liveBleed.rem = []; liveBleed.tick = 0;
+    liveBleed.loc = []; liveBleed.rem = []; liveBleed.tick = 0; liveBleed.heard = 0;
     var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
     setLiveBleedUI('wait', '\uD83C\uDFA7 Bleed check: talk normally \u2014 it checks whether ' + other + '\u2019s voice reaches your mic');
     liveBleed.timer = setInterval(function() {
@@ -1123,7 +1131,17 @@ function evalLiveBleed(other) {
   if (n < 150) return;
   /* only judge once the other person has really spoken */
   var rs = R.slice().sort(function(a, b) { return a - b; });
-  if (pct(rs, 0.95) < 0.003 || pct(rs, 0.80) < 4 * pct(rs, 0.35)) return;
+  if (pct(rs, 0.95) < 0.0004) { liveBleed.heard = 0; return; }        // no voice has arrived
+  if (pct(rs, 0.80) < 4 * pct(rs, 0.35)) {
+    /* The voice arrives, but talk and pauses are too alike to measure (noisy
+       room, or they speak little). After 40 s stop holding Record back: both
+       finished files are still compared after recording, and a leaked pair
+       cannot be sent. */
+    liveBleed.heard = (liveBleed.heard || 0) + 1;
+    if (liveBleed.heard >= 20 && liveBleed.state === 'wait')
+      setLiveBleedUI('warn', '\u26A0 Bleed check could not measure clearly \u2014 keep the volume low. The files are checked again after recording.');
+    return;
+  }
   var best = null;
   for (var lag = 0; lag <= LIVE_BLEED_MAX_LAG; lag++) {
     var r = analyzeBleed(L.slice(lag), R.slice(0, n - lag));
@@ -1341,6 +1359,7 @@ function meterTick() {
 }
 
 function stopMeter() {
+  stopCallAudio();
   stopLiveBleed();
   stopSetupGate();
   if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
@@ -2530,6 +2549,7 @@ function rawTrackOk(raw) {
 }
 async function setupCallEchoControl() {
   if (callTrack || callEcState === 'pending' || !localStream) return;
+  if (callEcFailed) { callEcState = 'unsupported'; return; }
   if (isIOSDevice() || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { callEcState = 'unsupported'; return; }
   var raw = localStream.getAudioTracks()[0];
   if (!raw) return;
@@ -2565,6 +2585,148 @@ function stopCallTrack() {
   callTrack = null; callEcState = 'off';
 }
 
+/* ============================================================
+   CALL AUDIO HEALTH  (no more one-way calls)
+   Checks four times a second that sound really flows:
+     - the echo-cancelled call mic goes silent while the raw mic hears
+       speech  -> send the raw mic instead
+     - the raw mic itself is dead -> tell its owner, in the mic line
+     - the other side says they are talking but nothing arrives here ->
+       ask them to switch mic, then dial the call again
+     - the voice arrives very quietly -> boost it in this earphone
+   Only the call is touched. The recorded file always reads the raw mic.
+   ============================================================ */
+let ca = null;                 // running state, or null
+let callEcFailed = false;      // call mic was silent once: keep using the raw mic
+let redialCount = 0;
+function caRms(an, buf) { an.getFloatTimeDomainData(buf); var t = 0; for (var i = 0; i < buf.length; i++) t += buf[i] * buf[i]; return Math.sqrt(t / buf.length); }
+function caTap(stream) {
+  var an = meterCtx.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0;
+  var src = meterCtx.createMediaStreamSource(stream); src.connect(an); return { an: an, src: src };
+}
+function startCallAudio() {
+  stopCallAudio();
+  if (!meterCtx || !localStream || !remoteStream) return;
+  try {
+    ca = { raw: caTap(localStream), rem: caTap(remoteStream), call: null, callOf: null, buf: new Float32Array(2048),
+           rawHist: [], remHist: [], calPrev: 0, dead: 0, zero: 0, rawZero: 0, remHot: 0, lastTalk: 0,
+           lastArrive: 0, lost: 0, noAudio: false, mySpeech: [], theirSpeech: [], blocked: false, boost: 1, gain: null, since: Date.now() };
+    ca.timer = setInterval(caTick, 250);
+  } catch(e) { ca = null; }
+}
+function stopCallAudio() {
+  if (!ca) return;
+  clearInterval(ca.timer);
+  try { ca.raw.src.disconnect(); ca.rem.src.disconnect(); if (ca.call) ca.call.src.disconnect(); if (ca.gain) ca.gain.disconnect(); } catch(e) {}
+  var a = $('#remoteAudio'); if (a) a.muted = false;
+  ca = null;
+}
+function caFloor(h) { return h.length < 12 ? 0 : pct(h.slice().sort(function(x, y){ return x - y; }), 0.2); }
+function caMedian(h) { return pct(h.slice().sort(function(x, y){ return x - y; }), 0.5); }
+function caTick() {
+  if (!ca) return;
+  var now = Date.now(), audio = $('#remoteAudio');
+  if (audio && audio.srcObject && audio.paused) audio.play().then(function(){ if (ca) ca.blocked = false; }, function(){ if (ca) ca.blocked = true; });
+  else ca.blocked = false;
+  if (meterCtx.state !== 'running') { if (audio) audio.muted = false; return; }
+  if (callTrack !== ca.callOf) {
+    if (ca.call) { try { ca.call.src.disconnect(); } catch(e) {} }
+    ca.callOf = callTrack; ca.dead = ca.zero = 0;
+    ca.call = callTrack ? caTap(new MediaStream([callTrack])) : null;
+    return;
+  }
+  var raw = caRms(ca.raw.an, ca.buf), rem = caRms(ca.rem.an, ca.buf);
+  ca.rawHist.push(raw); if (ca.rawHist.length > 80) ca.rawHist.shift();
+  ca.remHist.push(rem); if (ca.remHist.length > 80) ca.remHist.shift();
+  var talking = raw > 0.0008 && raw > 3 * caFloor(ca.rawHist);
+  if (rem > 0.0015) ca.remHot = now + 600;
+  if (rem > 0.0002) { ca.lastArrive = now; ca.lost = 0; ca.noAudio = false; }
+  if (talking) { ca.lastTalk = now; ca.mySpeech.push(raw); if (ca.mySpeech.length > 60) ca.mySpeech.shift(); }
+  if (rem > 0.0004 && rem > 3 * caFloor(ca.remHist)) { ca.theirSpeech.push(rem); if (ca.theirSpeech.length > 40) ca.theirSpeech.shift(); }
+
+  /* my raw mic: exact silence means muted or not plugged in */
+  ca.rawZero = raw < 0.000005 ? ca.rawZero + 1 : 0;
+  var silent = ca.rawZero >= 24;                       // 6 s
+  if (silent && !deviceProblem) deviceProblem = { kind: 'silent',
+    text: 'Your microphone is giving no sound \u2014 check the mute switch and the plug, or choose the right mic (computer: Sound settings \u2192 Input), then refresh this page' };
+  else if (!silent && deviceProblem && deviceProblem.kind === 'silent') deviceProblem = null;
+
+  /* my call mic. Judged only while the other side is quiet: echo cancelling
+     their voice out of a loud room is its job, not a fault. */
+  if (ca.call) {
+    var cal = caRms(ca.call.an, ca.buf), best = Math.max(cal, ca.calPrev); ca.calPrev = cal;
+    ca.zero = (best < 0.000005 && raw > 0.00002) ? ca.zero + 1 : 0;
+    if (talking && now > ca.remHot) ca.dead = best < raw * 0.06 ? ca.dead + 1 : 0;
+    if (ca.zero >= 8 || ca.dead >= 6 || callTrack.readyState !== 'live') useRawForCall();
+  }
+  caBoost(audio);
+}
+function useRawForCall() {
+  var raw = localStream && localStream.getAudioTracks()[0];
+  if (!raw || !callTrack) return false;
+  var old = callTrack; callTrack = null; callEcState = 'unsupported'; callEcFailed = true;
+  sendTrack(mediaConn, raw);
+  setTimeout(function(){ try { old.stop(); } catch(e) {} }, 500);
+  updateRecButtonWarning();
+  return true;
+}
+function sendTrack(call, track) {
+  if (!call || !call.peerConnection || !call.peerConnection.getSenders) return;
+  call.peerConnection.getSenders().forEach(function(snd) {
+    if ((!snd.track || snd.track.kind === 'audio') && snd.track !== track) snd.replaceTrack(track).catch(function(){});
+  });
+}
+/* Mics without auto gain can arrive 20 dB too quiet to follow. Computers
+   only: on phones the echo canceller may not know about this playback. */
+function caBoost(audio) {
+  if (/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) || isIOSDevice() || ca.theirSpeech.length < 12) return;
+  var want = Math.max(1, Math.min(12, 0.05 / Math.max(1e-6, caMedian(ca.theirSpeech))));
+  if (want < 1.6 && !ca.gain) return;
+  try {
+    if (!ca.gain) {
+      ca.gain = meterCtx.createGain(); ca.gain.gain.value = 1;
+      var lim = meterCtx.createDynamicsCompressor(); lim.threshold.value = -12; lim.ratio.value = 12; lim.attack.value = 0.003; lim.release.value = 0.15;
+      ca.rem.src.connect(ca.gain); ca.gain.connect(lim); lim.connect(meterCtx.destination);
+    }
+    ca.boost = want; ca.gain.gain.setTargetAtTime(want, meterCtx.currentTime, 0.4);
+    if (audio) audio.muted = true;                     // heard through the boosted path instead
+  } catch(e) { if (audio) audio.muted = false; }
+}
+/* What the other side reports about sound, once per setup message */
+function onPeerAudio(d) {
+  if (!ca) return;
+  if (d.talk === true && meterCtx && meterCtx.state === 'running') {
+    if (Date.now() - ca.lastArrive > 2500) { if (++ca.lost >= 3) ca.noAudio = true; }
+    else ca.lost = 0;
+  }
+  if (d.noAudio === true || d.redial === true) fixMySound(d.redial === true);
+}
+let lastSoundFix = 0;
+function fixMySound(redialOnly) {
+  if (Date.now() - lastSoundFix < 7000) return;
+  lastSoundFix = Date.now();
+  if (!redialOnly && useRawForCall()) return;          // first remedy: the other mic path
+  var raw = localStream && localStream.getAudioTracks()[0];
+  if (!redialOnly && raw && !callTrack) sendTrack(mediaConn, raw);
+  if (myRole !== 'guest') { sendData({ type: 'setup', redialOnly: true, redial: true, items: mySetupItems() }); return; }
+  if (redialCount >= 4 || !peer || peer.destroyed || !localStream) return;
+  redialCount++;
+  try { setupMediaConn(peer.call(getRoomPeerId(roomCode), callTrack ? new MediaStream([callTrack]) : localStream)); } catch(e) {}
+}
+/* Plain lines under the setup list. They inform; they do not lock Record. */
+function callAudioLines() {
+  if (!ca) return [];
+  var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1', out = [];
+  if (ca.blocked) out.push({ state: 'bad', text: 'Click anywhere on this page to hear ' + other });
+  else if (ca.noAudio) out.push({ state: 'bad', text: other + ' is talking but no sound arrives \u2014 fixing the connection\u2026' });
+  else if (ca.lastArrive && ca.theirSpeech.length >= 4) {
+    out.push({ state: 'ok', text: other + '\u2019s voice is arriving. Can\u2019t hear it? Raise your volume and check the output device in Sound settings' });
+    if (ca.theirSpeech.length >= 12 && caMedian(ca.theirSpeech) < 0.008) out.push({ state: 'wait', text: other + '\u2019s mic is very quiet \u2014 ask them to raise their input volume' });
+  }
+  if (ca.mySpeech.length >= 12 && caMedian(ca.mySpeech) < 0.006) out.push({ state: 'bad', text: 'Your mic is very quiet \u2014 raise the input volume to 90\u2013100 in Sound settings, or bring the mic closer' });
+  return out;
+}
+
 function setupMediaConn(call) {
   if (mediaConn && mediaConn !== call) { try { mediaConn.close(); } catch(e) {} }
   mediaConn = call;
@@ -2595,9 +2757,12 @@ function setupMediaConn(call) {
   }
 
   call.on('stream', function(remote) {
+    /* a retry can leave an older call finishing late: its dead stream used
+       to replace the live one here, so this side heard nothing */
+    if (mediaConn !== call) return;
     remoteStream = remote;
     applyCallTrack(call);
-    setTimeout(startLiveBleed, 300);
+    setTimeout(function(){ if (mediaConn === call) { startLiveBleed(); startCallAudio(); } }, 300);
     var audio = $('#remoteAudio');
     if (audio) {
       audio.srcObject = remote;
@@ -2616,9 +2781,10 @@ function setupMediaConn(call) {
     onCallConnected();
   });
   call.on('close', function() {
-    if (isRecording) setStatus('\u26A0 Call dropped \u2014 your recording is safe', 'warning');
+    if (mediaConn === call && isRecording) setStatus('\u26A0 Call dropped \u2014 your recording is safe', 'warning');
   });
   call.on('error', function(e) {
+    if (mediaConn !== call) return;
     setStatus('Call error \u2014 please retry', 'error');
   });
 }

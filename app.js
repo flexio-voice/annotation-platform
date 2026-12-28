@@ -999,7 +999,7 @@ async function openAnnotation(convId){
       const ann=await api({action:'getAnnotation',userId:currentUser.userId,convId});
       if(ann.annotation){
         if(ann.annotation.segments)segs=ann.annotation.segments.map(s=>({
-          start:s.start,checked:true,
+          start:s.start,checked:true,...(s.needsCheck?{split:true}:{}),
           /* a speaker with no text is left out of the saved record, so place
              each one by its speaker number, never by its position */
           spk:[1,2].map(n=>{const d=(s.speakers||[]).find(x=>+x.speaker===n)||{};
@@ -1114,16 +1114,22 @@ function drawWave(){const c=$('#wave');if(!c||!c.clientWidth||!total)return;
   // Playhead
   g.fillStyle='#fff';g.fillRect(au.currentTime/total*w,0,2,h)}
 
-let drag=-1;
+let drag=-1,dragFrom=null;
 function waveAt(e){const r=$('#wave').getBoundingClientRect();return Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*total}
 $('#wave').onpointerdown=e=>{if(!total)return;const t=waveAt(e),tol=total*10/$('#wave').clientWidth;
-  drag=segs.findIndex((s,i)=>i&&Math.abs(s.start-t)<tol);if(drag<0)au.currentTime=t;else $('#wave').setPointerCapture(e.pointerId);drawWave()};
+  drag=segs.findIndex((s,i)=>i&&Math.abs(s.start-t)<tol);if(drag<0)au.currentTime=t;else{dragFrom=segs[drag].start;$('#wave').setPointerCapture(e.pointerId)}drawWave()};
 $('#wave').onpointermove=e=>{if(drag<1)return;segs[drag].start=Math.max(segs[drag-1].start+1,Math.min(end(drag)-1,waveAt(e)));segs[drag].checked=false;drawWave()};
 $('#wave').onpointerup=$('#wave').onpointercancel=()=>{if(drag>0){
   // Smart snap: when user releases drag, snap to nearest quiet point
   const t=segs[drag].start;
   const snapped=snapToQuiet(t,0.5); // ±0.5s snap radius
+  const was=dragFrom,d0=drag;
   segs[drag].start=Math.max(segs[drag-1].start+0.5,Math.min(end(drag)-0.5,snapped));
+  if(was!==null&&(isLong(d0-1)||isLong(d0))){const now=segs[d0].start,after=Math.max(len(d0-1),len(d0));segs[d0].start=was;
+    const before=Math.max(len(d0-1),len(d0));
+    if(before>=rules.maxSeg&&after<before)segs[d0].start=now; // it was already too long and this improves it
+    else alert(`That would make a segment longer than ${rules.maxSeg} seconds, so the cut was put back.`)}
+  dragFrom=null;
   drag=-1;saveLocal();renderAnnotate()}};
 
 function tick(){if(stopAt!==null&&au.currentTime>=stopAt){au.pause();stopAt=null}
@@ -1167,6 +1173,74 @@ function autoCut(){
     segs.push(blank(s));
   }
   cur=0;saveLocal()}
+/* ====== FIX SEGMENTS OVER THE LIMIT, KEEPING THE TEXT ======
+   Auto Cut starts over with empty boxes. This one re-cuts only the stretches
+   that are too long and carries the typed text along: each word is placed by
+   how much of that speaker's speech has passed in its old segment. That is an
+   estimate, so every changed segment is marked and cannot be submitted until
+   someone has listened to it and ticked it. */
+let longUndo=null;
+const isLong=i=>len(i)>=rules.maxSeg;
+function speechBetween(k,a,b){let v=0;const n=voiced[k]?voiced[k].length:0;for(let i=Math.max(0,Math.floor(a/FR)),e=Math.min(n,Math.floor(b/FR));i<e;i++)v+=voiced[k][i];return v}
+function evenCuts(a,b){
+  const max=rules.maxSeg-1,n=Math.max(2,Math.ceil((b-a)/Math.min(37,max-1))),out=[];let prev=a;
+  for(let left=n;left>1;left--){
+    const want=prev+(b-prev)/left,lo=Math.max(prev+2,b-max*(left-1),want-7),hi=Math.min(prev+max,b-2,want+7);
+    let p=smartPauses(lo,hi,0.25);if(!p.length)p=smartPauses(lo,hi,0.1);
+    let t;
+    if(p.length){p.sort((x,y)=>(y.score-Math.abs((y.start+y.end)/2*FR-want)*.3)-(x.score-Math.abs((x.start+x.end)/2*FR-want)*.3));
+      t=quietestPoint(p[0].start*FR,p[0].end*FR)}
+    else t=quietestPoint(lo,hi);
+    t=Math.max(lo,Math.min(hi,snapToZeroCrossing(t)));out.push(t);prev=t}
+  return out}
+/* split text at the given fractions (0..1), at a word gap, at a sentence end if one is near */
+function splitText(text,fr){
+  const w=(text||'').trim().match(/\S+/g)||[];if(!w.length)return fr.concat(1).map(()=>'');
+  const tot=w.reduce((n,x)=>n+x.length,0),pos=[0];w.forEach(x=>pos.push(pos[pos.length-1]+x.length/tot));
+  const idx=[];let last=0;
+  for(const f of fr){let best=last,bd=9;
+    for(let i=last;i<=w.length;i++){const stop=i>0&&i<w.length&&/[.?!।॥۔؟]["')\]]*$/.test(w[i-1]);
+      const d=Math.abs(pos[i]-f)-(stop?.05:0);if(d<bd){bd=d;best=i}}
+    if(f<=0)best=last;if(f>=1)best=w.length;
+    idx.push(best);last=best}
+  const out=[];let a=0;for(const i of idx.concat(w.length)){out.push(w.slice(a,i).join(' '));a=i}
+  return out}
+function fixLongSegments(){
+  const old=segs.map((s,i)=>({...s,end:end(i),long:isLong(i)}));
+  if(!old.some(s=>s.long))return 0;
+  const made=[];
+  for(let i=0;i<old.length;){
+    if(!old[i].long){const{end:_e,long:_l,...keep}=old[i];made.push(keep);i++;continue}
+    let j=i;while(j<old.length&&old[j].long)j++;
+    const a=old[i].start,b=old[j-1].end,starts=[a,...evenCuts(a,b)],ends=[...starts.slice(1),b];
+    const fresh=starts.map((st,n)=>({...blank(st),checked:n===0&&!!old[i].checked,split:true,_t:[[],[]]}));
+    for(let m=i;m<j;m++)for(const k of [0,1]){
+      const o=old[m],inner=starts.filter(x=>x>o.start+.001&&x<o.end-.001),all=speechBetween(k,o.start,o.end);
+      const parts=splitText(o.spk[k].text,inner.map(x=>all?speechBetween(k,o.start,x)/all:(x-o.start)/(o.end-o.start)));
+      const edges=[o.start,...inner,o.end];
+      parts.forEach((t,q)=>{const mid=(edges[q]+edges[q+1])/2,n=ends.findIndex(e=>mid<e);
+        if(t)fresh[n]._t[k].push({t,emo:o.spk[k].emo})})}
+    fresh.forEach(f=>{for(const k of [0,1]){const L=f._t[k];f.spk[k].text=L.map(x=>x.t).join(' ');
+        /* one emotion per speaker: the one that covers most of the text */
+        const c={};L.forEach(x=>{if(x.emo)c[x.emo]=(c[x.emo]||0)+x.t.length});f.spk[k].emo=Object.keys(c).sort((x,y)=>c[y]-c[x])[0]||''}
+      delete f._t;made.push(f)});
+    i=j}
+  try{localStorage.setItem('aap_old:'+draftKey(currentConvId)+':'+Date.now(),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}
+  longUndo={id:currentConvId,segs};segs=made;cur=Math.max(0,segs.findIndex(x=>x.split));saveLocal();renderAnnotate();
+  return segs.filter(x=>x.split).length}
+function renderLongBar(){
+  const box=$('#longBar');if(!box)return;box.innerHTML='';
+  const n=segs.filter((s,i)=>isLong(i)).length,todo=segs.filter(s=>s.split).length;
+  const editable=!['Submitted','Approved','Under Review'].includes(meta.conv.status);
+  if(n&&editable&&spk[0]&&spk[1]){
+    box.append(el('div',{className:'bad',style:'font-size:13px;margin-bottom:6px',textContent:`${n} segment${n>1?'s are':' is'} over ${rules.maxSeg} seconds and cannot be submitted. No need to type again.`}));
+    const b=el('button',{className:'btn btn-p',id:'fixLongBtn',textContent:'✂ Fix long segments (keep my text)'});
+    b.onclick=()=>{if(confirm('Long segments will be cut again at pauses and your text will be divided between them.\n\nAfter that, listen to each changed segment and correct the first and last words. Continue?'))fixLongSegments()};
+    box.append(b)}
+  if(todo)box.append(el('div',{className:'warn',id:'splitTodo',style:'font-size:13px;margin:6px 0',textContent:`⚠ ${todo} segment${todo>1?'s':''} still to check: listen, correct the first and last words, then tick the box above the text.`}));
+  if(longUndo&&longUndo.id===currentConvId){const u=el('button',{className:'btn',id:'undoLongBtn',textContent:'↩ Undo the re-cut'});
+    u.onclick=()=>{if(!confirm('Go back to the cuts and text from before? Corrections made after the re-cut will be lost.'))return;segs=longUndo.segs;longUndo=null;cur=0;saveLocal();renderAnnotate()};box.append(u)}}
+
 const end=i=>i+1<segs.length?segs[i+1].start:total,len=i=>end(i)-segs[i].start;
 const inSpeech=i=>{
   const f=Math.round(segs[i].start/FR);
@@ -1176,7 +1250,9 @@ const inSpeech=i=>{
   return qCount<7; // If less than 7 out of 11 frames are quiet, it's in speech
 };
 function addCut(t){if(!segs.length||segs.some(s=>Math.abs(s.start-t)<1)||t>total-1)return;segs.push(blank(t));segs.sort((a,b)=>a.start-b.start);saveLocal();renderAnnotate()}
-function removeCut(i){if(i<1)return;const a=segs[i-1],b=segs[i];for(const k of [0,1]){for(const f of ['text','norm'])a.spk[k][f]=[a.spk[k][f],b.spk[k][f]].filter(Boolean).join(' ');a.spk[k].emo||=b.spk[k].emo}
+function removeCut(i){if(i<1)return;
+  if(end(i)-segs[i-1].start>=rules.maxSeg&&!confirm(`Removing this cut makes a ${(end(i)-segs[i-1].start).toFixed(0)} second segment. The limit is ${rules.maxSeg} seconds. Remove it anyway?`))return;
+  if(segs[i].split)segs[i-1].split=true;const a=segs[i-1],b=segs[i];for(const k of [0,1]){for(const f of ['text','norm'])a.spk[k][f]=[a.spk[k][f],b.spk[k][f]].filter(Boolean).join(' ');a.spk[k].emo||=b.spk[k].emo}
   segs.splice(i,1);cur=Math.min(cur,segs.length-1);saveLocal();renderAnnotate()}
 $('#autoCutBtn').onclick=()=>{if(spk[0]&&spk[1]&&confirm('Auto Cut will rebuild all segments and clear text. Continue?')){autoCut();renderAnnotate()}};
 $('#cutHereBtn').onclick=()=>{
@@ -1192,7 +1268,7 @@ $('#prevSeg').onclick=()=>goSeg(cur-1);$('#nextSeg').onclick=()=>goSeg(cur+1);
 function goSeg(i){if(i<0||i>=segs.length)return;cur=i;au.pause();au.currentTime=segs[i].start;renderAnnotate()}
 
 /* ====== ANNOTATION EDITORS ====== */
-function renderAnnotate(){drawWave();renderCutList();renderSegBar();renderEditors();renderChecks()}
+function renderAnnotate(){renderLongBar();drawWave();renderCutList();renderSegBar();renderEditors();renderChecks()}
 
 function renderSegBar(){
   const bar=$('#segBar');bar.innerHTML='';
@@ -1216,6 +1292,10 @@ function renderCutList(){
 function renderEditors(){
   const box=$('#editors');box.innerHTML='';focusBox=null;if(!segs.length)return;
   const s=segs[cur];
+  if(s.split){const c=el('input',{type:'checkbox',id:'splitOk',style:'width:auto;min-height:0;margin:0;flex:0 0 auto'});
+    c.onchange=()=>{if(c.checked){delete s.split;saveLocal();renderAnnotate()}};
+    box.append(el('div',{className:'card',style:'border-color:#f59e0b'},el('label',{style:'display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer'},c,
+      `Segment ${cur+1}: this text was divided automatically. Press Play Segment, correct the first and last words and the emotion for both speakers, then tick here.`)))}
   for(const k of [0,1]){const d=s.spk[k];
     const a=Math.floor(s.start/FR),b=Math.floor(end(cur)/FR);let v=0;for(let i=a;i<b;i++)v+=voiced[k][i]||0;
     const speaks=v*FR>.4;
@@ -1261,7 +1341,8 @@ function segErrors(i){const e=[],s=segs[i];let any=false;
     if(!d.emo)e.push(`Speaker ${k+1}: emotion not selected`);
     const bad=(d.text||'').match(/\[[^\]]*\]/g)?.filter(x=>![...PTAGS,...ATAGS].includes(x.slice(1,-1)));
     if(bad?.length)e.push(`Invalid tag ${bad[0]}`)}}
-  if(!any)e.push('Transcript is empty');return e}
+  if(!any)e.push('Transcript is empty');
+  if(s.split)e.push('text was divided automatically — listen and tick the box above the text');return e}
 
 function problems(){const p=[],c=meta.conv;
   if(!spk[0])return[soloMode?'Load the audio file first':'Load both audio files first'];
@@ -1284,7 +1365,7 @@ function renderChecks(){const p=problems();
 function buildRecord(){const c=meta.conv;return{conversation:{...c,languageCode:LANGS[c.language]},
   speakers:soloMode?meta.spk.slice(0,1):meta.spk,speakerCount:soloMode?1:2,
   speaker2StartOffsetSec:soloMode?0:(pad[1]-pad[0])/rules.rate,sampleRate:rules.rate,bitDepth:rules.bits,durationSec:+total.toFixed(3),confirmations:meta.ok,
-  segments:segs.map((s,i)=>({segment:i+1,start:+s.start.toFixed(3),end:+end(i).toFixed(3),
+  segments:segs.map((s,i)=>({segment:i+1,start:+s.start.toFixed(3),end:+end(i).toFixed(3),...(s.split?{needsCheck:true}:{}),
     speakers:s.spk.map((d,k)=>({speaker:k+1,emotion:d.emo,text:(d.text||'').trim(),...((d.norm||'').trim()?{normalised:(d.norm||'').trim()}:{})})).filter(d=>d.text)}))}}
 
 function buildCsv(r){const q=v=>{let s=String(v??'');if(/^[=+\-@]/.test(s))s="'"+s;return`"${s.replace(/"/g,'""')}"`};
