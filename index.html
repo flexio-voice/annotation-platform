@@ -165,6 +165,29 @@ progress{width:100%;height:6px;border-radius:3px;border:0;appearance:none}progre
   .card{padding:12px}
   canvas#wave{height:100px}
 }
+
+/* ---- ALIGNMENT FIXES ----
+   Buttons and inputs that sit in one row share one height, dropdowns inside
+   button rows size to their content instead of taking the whole line, and
+   phone-size buttons are all the same size (not just the blue ones). */
+.btn{justify-content:center;box-sizing:border-box;min-height:36px;line-height:1.2}
+input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),select{box-sizing:border-box;min-height:36px}
+.playbar select{width:auto;flex:0 0 auto;min-height:30px;line-height:1.2}
+.playbar button{min-height:30px;line-height:1.2}
+.playbar .time{margin-left:auto;white-space:nowrap}
+.cut-row .btn{min-height:0}
+.cut-row .cut-check{display:flex;gap:4px;align-items:center;font-size:11px;color:var(--y)}
+.cut-row .cut-check{white-space:nowrap}
+.cut-row .cut-check input{width:auto;min-height:0;margin:0;flex:0 0 auto}
+@media(max-width:600px){
+  .btn,.btn-p{min-height:44px;padding:10px 14px!important;font-size:14px!important}
+  input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),select{min-height:44px}
+  .playbar button,.playbar select{min-height:40px;font-size:14px;padding:8px 12px;flex:1 1 40%}
+  .playbar .time{flex-basis:100%;margin-left:0}
+  .cut-row .btn{min-height:32px;padding:4px 10px!important;font-size:12px!important}
+  .cut-row .cut-check{order:5;flex-basis:100%;padding-left:2px}
+  #syncCard div[style*="width:180px"]{width:auto!important;flex:1 1 80px;min-width:0}
+}
 </style></head><body>
 
 <!-- ========== LOGIN ========== -->

@@ -753,6 +753,47 @@ function applySoloUI(){
 }
 
 function resetAudio(){segs=[];total=0;au.pause();au.removeAttribute('src');Object.values(urls).forEach(URL.revokeObjectURL);urls={}}
+/* ====== CROSS-TALK (BLEED) CHECK ======
+   Each speaker's file must hold only that speaker. If the other voice
+   reached this mic (laptop/phone speaker, loud earphones), this file's
+   quiet floor rises whenever the other person talks. Same method and
+   threshold as the recording tool's QC, but here we have both files, so
+   we also search the playback delay (network + speaker, 0-600 ms). */
+const BLEED_DB=8, BLEED_FAINT=-30, BLEED_FR=0.04;   // other voice within 30 dB of own = re-record; 30-40 dB below = listen
+function bleedEnv(x,rate){const h=Math.round(rate*BLEED_FR),n=Math.floor(x.length/h),o=new Float32Array(n);
+  for(let i=0;i<n;i++){let e=0;for(let k=i*h;k<(i+1)*h;k++)e+=x[k]*x[k];o[i]=Math.sqrt(e/h)}return o}
+function pctOf(arr,p){if(!arr.length)return 0;const a=Array.from(arr).sort((x,y)=>x-y);return a[Math.min(a.length-1,Math.max(0,Math.floor(a.length*p)))]}
+function bleedAt(loc,rem,shift){
+  const L=[],R=[];for(let i=0;i<loc.length;i++){const j=i+shift;if(j>=0&&j<rem.length){L.push(loc[i]);R.push(rem[j])}}
+  if(L.length<300)return null;
+  const loud=pctOf(R,.80),quiet=pctOf(R,.35);if(loud<=0)return null;
+  const wl=[],wq=[];for(let i=0;i<L.length;i++){if(R[i]>=loud)wl.push(L[i]);else if(R[i]<=quiet)wq.push(L[i])}
+  if(wl.length<15||wq.length<15)return null;
+  const fl=pctOf(wl,.2),fq=pctOf(wq,.2),own=pctOf(L,.95),e=1e-9;
+  return{db:20*Math.log10((fl+e)/(fq+e)),ratioDb:20*Math.log10((fl+e)/(own+e))}}
+function measureBleed(k){
+  const o=1-k;if(!spk[k]||!spk[o]||spk[o].silent||spk[k].silent)return null;
+  const rate=rules.rate,h=Math.round(rate*BLEED_FR);
+  const loc=bleedEnv(spk[k].x,spk[k].rate||rate),rem=bleedEnv(spk[o].x,spk[o].rate||rate);
+  const d=Math.round((pad[k]-pad[o])/h);let best=null;
+  for(let lag=0;lag<=Math.round(0.6/BLEED_FR);lag++){const r=bleedAt(loc,rem,d-lag);if(r&&(!best||r.db>best.db))best={...r,lagMs:lag*BLEED_FR*1000}}
+  return best}
+function bleedReport(){
+  const out=[];
+  for(const k of [0,1]){const r=measureBleed(k);if(!r)continue;
+    const me='Speaker '+(k+1),them='Speaker '+(2-k);
+    if(r.db<BLEED_DB)out.push({cls:'ok',k,text:`✓ ${me} file: clean — ${them}'s voice not found`,r});
+    else if(r.ratioDb<=BLEED_FAINT)out.push({cls:'warn',k,text:`⚠ ${me} file: ${them}'s voice is faintly audible (${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — listen once before submitting`,r});
+    else out.push({cls:'bad',k,text:`✗ ${me} file: ${them}'s voice is in this file (only ${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — cross-channel bleed, re-record ${me} with wired earphones`,r})}
+  return out}
+function showBleed(box){
+  if(!box)return;const old=box.querySelector('#bleedRep');if(old)old.remove();
+  const rows=bleedReport();if(!rows.length)return;
+  const d=el('div',{id:'bleedRep',style:'margin-top:8px'});d.append(el('b',{textContent:'Cross-channel bleed'}));
+  rows.forEach(x=>d.append(el('div',{className:x.cls,style:'font-size:13px;margin:2px 0',textContent:x.text})));
+  if(rows.some(x=>x.cls==='bad'))d.append(el('div',{className:'bad',style:'font-size:13px;margin-top:4px;font-weight:600',textContent:'⛔ This pair cannot be uploaded — record the conversation again.'}));
+  box.append(d)}
+
 function onBothLoaded(){
   updateUploadSteps(1);
   $('#syncCard').style.display='';$('#detailsCard').style.display='';$('#uploadActions').style.display='';
@@ -768,6 +809,7 @@ function onBothLoaded(){
     $('#syncMsg').textContent='✓ Speaker 2 starts '+d.toFixed(3)+' seconds '+(d>0?'later':'earlier')+'. Auto-aligned. If it sounds wrong, adjust manually.';
   }
   $('#offset').value=d===null?0:(d||0).toFixed(3);applyOffset();
+  showBleed($('#report'));
   updateUploadSteps(2);}
 
 function applyOffset(keep){
@@ -779,7 +821,8 @@ function applyOffset(keep){
   for(let i=0;i<n;i++)quiet[i]=!voiced[0][i]&&!voiced[1][i];
   Object.values(urls).forEach(URL.revokeObjectURL);urls={};setSrc($('#srcSelect').value);
   computeEnergy();
-  if(!keep)autoCut()}
+  if(!keep)autoCut();
+  if($('#pg-upload')&&$('#pg-upload').style.display!=='none')showBleed($('#report'))}
 $('#autoSync').onclick=()=>{if(confirm('Auto align will rebuild all cuts and clear your text. Continue?')){
   const d=findOffset();
   if(d===null){$('#syncMsg').className='warn';$('#syncMsg').textContent='Auto align failed. Set offset manually.'}
@@ -797,6 +840,10 @@ $('#uploadDriveBtn').onclick=async()=>{
   if(!c.language){$('#uploadMsg').textContent='Please select a language';$('#uploadMsg').className='bad';return}
   if(!c.id||!/^[\w-]{1,60}$/.test(c.id)){$('#uploadMsg').textContent='Enter a Conversation ID (letters, numbers, dashes only)';$('#uploadMsg').className='bad';return}
   if(!spk[0]||(!soloMode&&!spk[1])){$('#uploadMsg').textContent='Load both audio files first';$('#uploadMsg').className='bad';return}
+  /* leak-proof: a file that carries the other speaker's voice never enters the dataset */
+  const leak=bleedReport().filter(x=>x.cls==='bad');
+  if(leak.length){$('#uploadMsg').className='bad';
+    $('#uploadMsg').textContent='⛔ Upload blocked — cross-channel bleed: '+leak.map(x=>'Speaker '+(x.k+1)+' file has Speaker '+(2-x.k)+"'s voice").join('; ')+'. Record this conversation again with wired earphones.';return}
   updateUploadSteps(3);
   $('#uploadDriveBtn').disabled=true;$('#uploadProg').style.display='';$('#uploadMsg').className='';
   try{
@@ -817,6 +864,7 @@ $('#uploadDriveBtn').onclick=async()=>{
       if(name.includes('spk1'))uploadedFileIds.spk1=lastFileId;
       else uploadedFileIds.spk2=lastFileId}
     currentConvId=c.id;
+    cacheLoadedAudio(c.id);
     // Save conversation record
     await api({action:'saveConversation',userId:currentUser.userId,
       record:{conversation:c,
@@ -840,7 +888,10 @@ async function openAnnotation(convId){
     $('#annotateStatus').textContent='Audio loaded. Start annotating below.';$('#annotateStatus').className='ok';
     setupAnnotateWorkspace();return}
   try{
+    /* start clean: nothing from a previously opened conversation carries over */
+    au.pause();spk=[null,null];segs=[];cur=0;meta.ok={};
     const r=await api({action:'getConversation',userId:currentUser.userId,convId});
+    if(currentConvId!==convId)return;
     meta.conv={...r.conversation,id:convId,language:r.conversation.language};
     /* A solo conversation stores one Speakers row and leaves spk2FileId
        empty, so either signal identifies it. Both are required to be
@@ -850,8 +901,15 @@ async function openAnnotation(convId){
       || (Array.isArray(r.speakers) && r.speakers.length===1)
       || (r.audioUrls && r.audioUrls.spk1 && !r.audioUrls.spk2);
     soloMode=!!savedSolo;
-    if(r.speakers&&r.speakers.length>=2){meta.spk=[r.speakers[0]||{},r.speakers[1]||{}]}
-    else if(r.speakers&&r.speakers.length===1){meta.spk=[r.speakers[0]||{},{country:'India'}]}
+    /* The Speakers sheet stores the language as "nativeLang" (and cells can
+       come back as numbers); the form and the checks use "native". Without
+       this, every conversation reopened from My Work failed "native is
+       required" and Submit stayed disabled with no way to fix it. */
+    const spkFromSheet=x=>{x=x||{};const o={};for(const k of Object.keys(x))o[k]=x[k]===null||x[k]===undefined?'':String(x[k]);
+      if(!o.native&&o.nativeLang)o.native=o.nativeLang;return o};
+    const rows=(r.speakers||[]).slice().sort((a,b)=>(+a.channel||0)-(+b.channel||0));
+    if(rows.length>=2){meta.spk=[spkFromSheet(rows[0]),spkFromSheet(rows[1])]}
+    else if(rows.length===1){meta.spk=[spkFromSheet(rows[0]),{country:'India'}]}
     if(r.hasAnnotation){
       const ann=await api({action:'getAnnotation',userId:currentUser.userId,convId});
       if(ann.annotation){
@@ -866,6 +924,18 @@ async function openAnnotation(convId){
     const af0=$('#af0'),af1=$('#af1');
     if(af0)af0.onchange=e=>{loadAudioForAnnotate(0,e.target.files[0])};
     if(af1)af1.onchange=e=>{loadAudioForAnnotate(1,e.target.files[0])};
+    /* work typed since the last Save Draft (kept on every edit) */
+    const draft=(meta.conv.status==='Approved')?null:restoreLocal(convId);
+    if(draft){segs=draft.segs;if(draft.ok)meta.ok=draft.ok}
+    if(draft&&draft.offset!=null&&$('#offset'))$('#offset').value=draft.offset;
+    /* audio this browser already has: load it without asking */
+    const c0=await audioCacheGet(convId,0),c1=soloMode?null:await audioCacheGet(convId,1);
+    if(currentConvId!==convId)return;
+    if(c0||c1){
+      $('#annotateStatus').insertAdjacentHTML('afterbegin','<div class="ok" id="cacheMsg" style="margin-bottom:6px">\u2713 Audio is saved in this browser \u2014 loading it again'+(c0&&(c1||soloMode)?'':' (load the missing file below)')+'...</div>');
+      if(c0)await loadAudioForAnnotate(0,c0);
+      if(c1)await loadAudioForAnnotate(1,c1);
+    }
   }catch(e){$('#annotateStatus').textContent='Error: '+e.message;$('#annotateStatus').className='bad'}}
 
 async function loadAudioForAnnotate(k,file){
@@ -874,11 +944,13 @@ async function loadAudioForAnnotate(k,file){
   try{const w=await readWav(file),err=formatErrors(w);
     if(err.length){alert('File rejected: '+err.join(', '));return}
     w.x=toFloat(w);w.lv=levels(w.x);spk[k]=w;
+    if(currentConvId)audioCachePut(currentConvId,k,file);
     if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
     if(spk[0]&&spk[1]){
       applyOffset(segs.length>0);
       if(!segs.length)autoCut();
       $('#annotateStatus').textContent='✓ Audio loaded. Start annotating.';$('#annotateStatus').className='ok';
+      showBleed($('#annotateStatus'));
       setupAnnotateWorkspace()}}catch(e){alert(e.message)}}
 
 function setupAnnotateWorkspace(){
@@ -1025,9 +1097,10 @@ function renderCutList(){
   segs.forEach((s,i)=>{if(!i)return;
     const row=el('div',{className:'cut-row'});
     row.append(el('span',{className:'cut-label '+(len(i)>=rules.maxSeg?'bad':''),textContent:`Cut ${i}: ${T(s.start)} (${len(i).toFixed(1)}s)`}));
-    const pb=el('button',{className:'btn',textContent:'▶ Listen',style:'font-size:11px;padding:3px 6px'});pb.onclick=()=>{au.currentTime=Math.max(0,s.start-2);stopAt=s.start+2;au.play()};row.append(pb);
+    /* checkbox (when shown) sits between the label and the buttons, so Listen and ✕ stay in the same place on every row */
     if(inSpeech(i)){const c=el('input',{type:'checkbox',checked:s.checked});c.onchange=()=>{s.checked=c.checked;saveLocal();renderAnnotate()};
-      row.append(el('label',{style:'display:flex;gap:4px;align-items:center;font-size:11px;color:var(--y)'},c,'I checked — no word is cut'))}
+      row.append(el('label',{className:'cut-check'},c,'I checked — no word is cut'))}
+    const pb=el('button',{className:'btn',textContent:'▶ Listen',style:'font-size:11px;padding:3px 6px'});pb.onclick=()=>{au.currentTime=Math.max(0,s.start-2);stopAt=s.start+2;au.play()};row.append(pb);
     const x=el('button',{className:'btn',textContent:'✕',style:'font-size:11px;padding:3px 6px'});x.onclick=()=>removeCut(i);row.append(x);
     box.append(row)})}
 
@@ -1110,10 +1183,43 @@ function buildCsv(r){const q=v=>{let s=String(v??'');if(/^[=+\-@]/.test(s))s="'"
   r.segments.forEach(s=>s.speakers.forEach(d=>rows.push([s.segment,s.start,s.end,d.speaker,d.emotion,d.text,d.normalised])));
   return'\ufeff'+rows.map(x=>x.map(q).join(',')).join('\n')}
 
+/* ====== SURVIVE A REFRESH ======
+   Audio lives only in memory, so a refresh used to lose it and the
+   annotator had to download the WAVs from Drive and load them again.
+   We keep each conversation's WAVs in this browser (IndexedDB) and load
+   them back automatically. The typed work is kept per user in
+   localStorage on every edit and restored too. */
+const AUDIO_DB='aap_audio',AUDIO_STORE='wav',AUDIO_KEEP=6;
+function audioDb(){return new Promise(res=>{let q;try{q=indexedDB.open(AUDIO_DB,1)}catch(e){return res(null)}
+  q.onupgradeneeded=()=>{const d=q.result;if(!d.objectStoreNames.contains(AUDIO_STORE))d.createObjectStore(AUDIO_STORE)};
+  q.onsuccess=()=>res(q.result);q.onerror=()=>res(null);q.onblocked=()=>res(null)})}
+async function audioCachePut(convId,k,file){
+  if(!convId||!file||!(file instanceof Blob))return;
+  const d=await audioDb();if(!d)return;
+  try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{})}catch(e){}
+  await new Promise(res=>{try{const tx=d.transaction(AUDIO_STORE,'readwrite');
+    tx.objectStore(AUDIO_STORE).put({blob:file,name:file.name||('speaker'+(k+1)+'.wav'),ts:Date.now()},convId+'|'+k);
+    tx.oncomplete=tx.onerror=tx.onabort=()=>res()}catch(e){res()}});
+  /* keep only the most recent conversations so the browser does not fill up */
+  await new Promise(res=>{try{const tx=d.transaction(AUDIO_STORE,'readwrite'),st=tx.objectStore(AUDIO_STORE),rows=[];
+    st.openCursor().onsuccess=e=>{const c=e.target.result;if(c){rows.push([c.key,c.value.ts||0]);c.continue();return}
+      const last={};rows.forEach(([key,ts])=>{const id=String(key).split('|')[0];last[id]=Math.max(last[id]||0,ts)});
+      const keep=new Set(Object.keys(last).sort((a,b)=>last[b]-last[a]).slice(0,AUDIO_KEEP));
+      rows.forEach(([key])=>{if(!keep.has(String(key).split('|')[0]))st.delete(key)})};
+    tx.oncomplete=tx.onerror=tx.onabort=()=>res()}catch(e){res()}});
+  d.close()}
+async function audioCacheGet(convId,k){
+  const d=await audioDb();if(!d)return null;
+  const v=await new Promise(res=>{try{const q=d.transaction(AUDIO_STORE).objectStore(AUDIO_STORE).get(convId+'|'+k);
+    q.onsuccess=()=>res(q.result||null);q.onerror=()=>res(null)}catch(e){res(null)}});
+  d.close();
+  return v&&v.blob?new File([v.blob],v.name||('speaker'+(k+1)+'.wav'),{type:'audio/wav'}):null}
+function cacheLoadedAudio(convId){[0,1].forEach(k=>{const w=spk[k];if(w&&w.file&&!w.silent)audioCachePut(convId,k,w.file)})}
+
+function draftKey(convId){return 'aap:'+((currentUser&&currentUser.userId)||'')+':'+convId}
 function saveLocal(){if(!currentConvId||!segs.length)return;
-  try{localStorage.setItem('aap:'+currentConvId,JSON.stringify({meta,segs,offset:$('#offset')?.value}))}catch(e){}}
-function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem('aap:'+convId));if(!s)return false;
-  meta=s.meta;segs=s.segs;return true}catch(e){return false}}
+  try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}}
+function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem(draftKey(convId)));if(!s||!Array.isArray(s.segs)||!s.segs.length)return null;return s}catch(e){return null}}
 
 $('#saveAnnotation').onclick=async()=>{
   if(!currentConvId){alert('No conversation is open');return}

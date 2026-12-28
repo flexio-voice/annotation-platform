@@ -625,6 +625,10 @@ function readMicProcessing(stream, tier) {
    speaker, and with echo cancellation off (raw audio) the other person's
    voice goes straight back to them as echo. On Android the BT mic also runs
    in call mode at 8-16 kHz. Detect it from device labels and warn loudly. */
+/* "Microphones" that are really the computer's own output: recording
+   them puts BOTH voices in this file. */
+const VIRTUAL_MIC_RE = /stereo mix|what u hear|wave ?out|loopback|cable output|vb-?audio|voicemeeter|virtual|soundflower|blackhole|monitor of/i;
+let deviceProblem = null;      // { kind: 'virtual'|'lowrate', text } | null
 const BT_RE = /bluetooth|airpods|\bbuds?\b|neckband|hands-?free|\bbt\b|\bhfp\b|wireless|tws/i;
 let btDetected = false;
 function detectBluetooth(stream) {
@@ -632,7 +636,14 @@ function detectBluetooth(stream) {
   try { var t = stream && stream.getAudioTracks()[0]; if (t && t.label) labels.push(t.label); } catch(e) {}
   var done = function() {
     btDetected = labels.some(function(l){ return BT_RE.test(l); });
+    var virt = labels.filter(function(l){ return VIRTUAL_MIC_RE.test(l); })[0];
+    deviceProblem = null;
+    if (virt) deviceProblem = { kind: 'virtual',
+      text: 'The selected microphone is "' + virt.slice(0, 40) + '" \u2014 that records the computer\u2019s sound (both voices), not your voice. Choose your real microphone.' };
+    else if (micProcessing.rate && micProcessing.rate < 44100) deviceProblem = { kind: 'lowrate',
+      text: 'This microphone gives only ' + Math.round(micProcessing.rate / 1000) + ' kHz (usually a Bluetooth headset mic). The SOP needs 48 kHz \u2014 use the phone/computer mic or wired earphones.' };
     updateRecButtonWarning();
+    renderSetupGate();
   };
   try {
     navigator.mediaDevices.enumerateDevices().then(function(ds) {
@@ -686,6 +697,11 @@ function fmtDb(v) {
 }
 
 function hpMeasureDb(analyser, freqHz, sampleRate, buf) {
+  /* Tone PROMINENCE, not loudness: the test tone is one narrow peak,
+     while speech (yours, or the other person's on a speaker) raises a
+     whole band at once. Peak at the tone minus the median of the
+     neighbouring bins stays near 0 for talking and jumps 20-40 dB when
+     the tone itself reaches the mic. */
   analyser.getFloatFrequencyData(buf);
   var binHz = sampleRate / analyser.fftSize;
   var centre = Math.round(freqHz / binHz);
@@ -693,7 +709,14 @@ function hpMeasureDb(analyser, freqHz, sampleRate, buf) {
   for (var i = Math.max(0, centre - 2); i <= Math.min(buf.length - 1, centre + 2); i++) {
     if (buf[i] > best) best = buf[i];
   }
-  return best;
+  var side = [];
+  for (var k = 8; k <= 30; k++) {
+    if (centre - k >= 0 && isFinite(buf[centre - k])) side.push(buf[centre - k]);
+    if (centre + k < buf.length && isFinite(buf[centre + k])) side.push(buf[centre + k]);
+  }
+  if (!side.length || !isFinite(best)) return best;
+  side.sort(function(a, b){ return a - b; });
+  return best - side[Math.floor(side.length / 2)];
 }
 
 function hpAverage(analyser, sampleRate, buf, ms) {
@@ -707,7 +730,7 @@ function hpAverage(analyser, sampleRate, buf, ms) {
       clearInterval(t);
       if (!vals.length) { resolve(null); return; }
       vals.sort(function(a, b){ return a - b; });
-      resolve(vals[Math.floor(vals.length * 0.8)]);   // 80th pct, ignores brief dips
+      resolve(vals[Math.floor(vals.length * 0.5)]);   // median: a steady tone holds, speech bursts don't
     }, ms);
   });
 }
@@ -890,6 +913,223 @@ function analyzeBleed(localEnv, remoteEnv) {
     ratioDb: ratioDb,
     verdict: db >= BLEED_WARN_DB ? 'bleed' : 'clean'
   };
+}
+
+/* ============================================================
+   LEAK-PROOF SETUP GATE
+   Recording cannot start until BOTH speakers pass, on their own device:
+     1. Microphone  - a real mic (not Stereo Mix / virtual), 44.1 kHz+
+     2. Earphones   - Headphone Check run and passed (no loudspeaker)
+     3. No leak     - live bleed meter: the other voice is not reaching
+                      this mic (needs both people to speak a little)
+   Each side measures itself and sends its result to the other, so the
+   host's Start Recording button only unlocks when both are green. The
+   same check keeps running while recording and raises an alarm if a
+   leak starts (earphones removed, volume turned up).
+   ============================================================ */
+let peerSetup = null;          // last { ready, items, qcBleed } from the other side
+let setupTimer = null;
+let setupSince = 0;
+function gateOff() { return !!(window.__TEST_GATE_OFF && !window.__TEST_GATE_FORCE_ON); }
+function mySetupItems() {
+  var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  var items = [];
+  items.push(deviceProblem
+    ? { key: 'mic', state: 'bad', text: deviceProblem.text }
+    : { key: 'mic', state: 'ok', text: 'Microphone OK' + (micProcessing.rate ? ' (' + Math.round(micProcessing.rate / 100) / 10 + ' kHz)' : '') });
+  if (!hpResult) items.push({ key: 'hp', state: 'todo', text: 'Tap \u201CRun Headphone Check\u201D' });
+  else if (hpResult.heard) items.push({ key: 'hp', state: 'bad', text: 'Loudspeaker detected \u2014 plug in earphones, then run the check again' });
+  else items.push({ key: 'hp', state: 'ok', text: 'Earphones OK' });
+  var b = liveBleed.state;
+  if (b === 'ok') items.push({ key: 'leak', state: 'ok', text: 'No leak \u2014 ' + other + '\u2019s voice is not reaching this mic' });
+  else if (b === 'warn') items.push({ key: 'leak', state: 'ok', text: 'Faint leak only \u2014 keep the volume low' });
+  else if (b === 'bad') items.push({ key: 'leak', state: 'bad', text: other + '\u2019s voice is reaching this mic \u2014 use wired earphones and lower the volume' });
+  else items.push({ key: 'leak', state: 'wait', text: 'Leak check: both of you say a few sentences' });
+  return items;
+}
+function itemsReady(items) { return !!items && items.length > 0 && items.every(function(i) { return i.state === 'ok'; }); }
+function sanitizePeerSetup(d) {
+  var out = { ready: !!d.ready, items: [], qcBleed: (d.qcBleed === 'bleed' || d.qcBleed === 'clean') ? d.qcBleed : null, ts: Date.now() };
+  if (Array.isArray(d.items)) d.items.slice(0, 5).forEach(function(i) {
+    if (!i || typeof i !== 'object') return;
+    var st = ['ok', 'bad', 'todo', 'wait'].indexOf(i.state) >= 0 ? i.state : 'wait';
+    out.items.push({ key: String(i.key || '').slice(0, 10), state: st, text: String(i.text || '').slice(0, 180) });
+  });
+  out.ready = out.ready && itemsReady(out.items);
+  return out;
+}
+function onPeerSetup(d) {
+  var before = peerSetup && peerSetup.qcBleed;
+  peerSetup = sanitizePeerSetup(d); renderSetupGate();
+  if (peerSetup.qcBleed !== before) updateHandoffButton();
+}
+function broadcastSetup() {
+  var items = mySetupItems();
+  sendData({ type: 'setup', ready: itemsReady(items), items: items,
+             qcBleed: bleedResult ? bleedResult.verdict : null });
+}
+function peerItems() {
+  if (peerSetup && Date.now() - peerSetup.ts < 12000) return peerSetup.items;
+  var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  if (Date.now() - setupSince > 20000)
+    return [{ key: 'ver', state: 'bad', text: other + '\u2019s page is out of date or not responding \u2014 ask them to refresh' }];
+  return [{ key: 'ver', state: 'wait', text: 'Waiting for ' + other + '\u2019s check\u2026' }];
+}
+function gateOpen() {
+  if (gateOff()) return true;
+  return itemsReady(mySetupItems()) && itemsReady(peerItems());
+}
+function setupGateEl() {
+  var e = document.getElementById('setupGate');
+  if (!e) {
+    var anchor = document.getElementById('bleedLive') || document.getElementById('hpRecWarn');
+    if (!anchor || !anchor.parentNode) return null;
+    e = document.createElement('div');
+    e.id = 'setupGate';
+    e.style.cssText = 'font-size:13px;border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;line-height:1.55;text-align:left;';
+    anchor.parentNode.insertBefore(e, anchor);
+  }
+  return e;
+}
+function gateRow(parent, it) {
+  var icon = it.state === 'ok' ? '\u2713' : it.state === 'bad' ? '\u2717' : it.state === 'todo' ? '\u25CB' : '\u2026';
+  var col = it.state === 'ok' ? 'var(--green)' : it.state === 'bad' ? 'var(--red)' : 'var(--text2)';
+  var r = document.createElement('div'); r.style.color = col; r.textContent = icon + ' ' + it.text; parent.appendChild(r);
+}
+function renderSetupGate() {
+  var e = setupGateEl(); if (!e) return;
+  var mine = mySetupItems(), theirs = peerItems();
+  var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  e.innerHTML = '';
+  var h = document.createElement('div'); h.style.fontWeight = '600'; h.style.marginBottom = '4px';
+  var open = itemsReady(mine) && itemsReady(theirs);
+  h.textContent = open ? '\u2705 Setup check passed \u2014 ready to record' : '\uD83D\uDD12 Setup check \u2014 recording unlocks when everything is green';
+  e.appendChild(h);
+  var a = document.createElement('div'); a.style.fontWeight = '600'; a.style.marginTop = '4px'; a.textContent = 'You'; e.appendChild(a);
+  mine.forEach(function(it) { gateRow(e, it); });
+  var b = document.createElement('div'); b.style.fontWeight = '600'; b.style.marginTop = '6px'; b.textContent = other; e.appendChild(b);
+  theirs.forEach(function(it) { gateRow(e, it); });
+  e.style.display = gateOff() ? 'none' : 'block';
+  var btn = $('#recBtn');
+  if (btn && myRole === 'host' && !isRecording) {
+    var ok = gateOpen();
+    btn.disabled = !ok;
+    btn.style.opacity = ok ? '' : '0.45';
+    btn.title = ok ? '' : 'Complete the setup check first';
+  }
+  renderRecordingAlarm(mine, theirs);
+}
+function renderRecordingAlarm(mine, theirs) {
+  var scr = document.getElementById('recordingScreen'); if (!scr) return;
+  var a = document.getElementById('leakAlarm');
+  var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  var meBad = mine.some(function(i) { return i.key === 'leak' && i.state === 'bad'; });
+  var themBad = theirs.some(function(i) { return i.key === 'leak' && i.state === 'bad'; });
+  if (!isRecording || gateOff() || (!meBad && !themBad)) { if (a) a.style.display = 'none'; return; }
+  if (!a) {
+    a = document.createElement('div'); a.id = 'leakAlarm';
+    a.style.cssText = 'margin:10px 0;padding:12px;border-radius:var(--radius-sm);background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.5);color:var(--red);font-weight:600;font-size:14px;line-height:1.5;';
+    scr.insertBefore(a, scr.firstChild);
+  }
+  a.style.display = 'block';
+  a.textContent = '\u26D4 Leak detected \u2014 ' + (meBad ? other + '\u2019s voice is reaching YOUR mic' : 'the other voice is reaching ' + other + '\u2019s mic') +
+    '. This recording will be rejected: stop, fix the earphones/volume, and record again.';
+}
+function startSetupGate() {
+  stopSetupGate();
+  setupSince = Date.now(); peerSetup = null;
+  renderSetupGate(); broadcastSetup();
+  setupTimer = setInterval(function() { renderSetupGate(); broadcastSetup(); }, 1500);
+}
+function stopSetupGate() { if (setupTimer) { clearInterval(setupTimer); setupTimer = null; } }
+
+/* ============================================================
+   LIVE BLEED METER
+   The QC above only tells you after recording. This watches the call
+   itself: whenever the other person talks, does this mic's quiet floor
+   rise? Then their voice is reaching this mic (laptop/phone speaker,
+   loud earphones) and the file will have cross-channel bleed. Shown on
+   the call screen before and during recording so the setup gets fixed
+   first. Raw mic only; nothing here changes the audio.
+   ============================================================ */
+const LIVE_BLEED_FRAMES = Math.round(30000 / BLEED_FRAME_MS);   // last 30 s
+const LIVE_BLEED_MAX_LAG = Math.round(400 / BLEED_FRAME_MS);    // speaker playback delay
+const LIVE_BLEED_FAINT_DB = -30;
+let liveBleed = { timer: null, loc: [], rem: [], tick: 0, state: '', clean: 0 };
+
+function liveBleedEl() {
+  var e = document.getElementById('bleedLive');
+  if (!e) {
+    var anchor = document.getElementById('hpRecWarn');
+    if (!anchor || !anchor.parentNode) return null;
+    e = document.createElement('div');
+    e.id = 'bleedLive';
+    e.style.cssText = 'display:none;font-size:13px;border-radius:var(--radius-sm);padding:10px 12px;line-height:1.5;';
+    anchor.parentNode.insertBefore(e, anchor);
+  }
+  return e;
+}
+function setLiveBleedUI(state, text) {
+  var e = liveBleedEl(); if (!e) return;
+  var changed = liveBleed.state !== state;
+  liveBleed.state = state;
+  if (changed) setTimeout(renderSetupGate, 0);
+  var col = state === 'bad' ? 'var(--red)' : state === 'warn' ? 'var(--yellow)' : state === 'ok' ? 'var(--green)' : 'var(--text2)';
+  e.style.display = 'block';
+  e.style.color = col;
+  e.style.border = '1px solid ' + (state === 'bad' ? 'rgba(239,68,68,0.35)' : state === 'warn' ? 'rgba(245,158,11,0.3)' : 'var(--border)');
+  e.style.background = state === 'bad' ? 'rgba(239,68,68,0.08)' : 'transparent';
+  e.textContent = text;
+}
+function startLiveBleed() {
+  stopLiveBleed();
+  if (!meterCtx || !localStream || !remoteStream) return;
+  try {
+    var la = meterCtx.createAnalyser(), ra = meterCtx.createAnalyser();
+    la.fftSize = ra.fftSize = 2048; la.smoothingTimeConstant = ra.smoothingTimeConstant = 0;
+    meterCtx.createMediaStreamSource(localStream).connect(la);
+    meterCtx.createMediaStreamSource(remoteStream).connect(ra);
+    var bl = new Float32Array(2048), br = new Float32Array(2048);
+    var rms = function(b) { var s = 0; for (var i = 0; i < b.length; i++) s += b[i] * b[i]; return Math.sqrt(s / b.length); };
+    liveBleed.loc = []; liveBleed.rem = []; liveBleed.tick = 0;
+    var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+    setLiveBleedUI('wait', '\uD83C\uDFA7 Bleed check: talk normally \u2014 it checks whether ' + other + '\u2019s voice reaches your mic');
+    liveBleed.timer = setInterval(function() {
+      la.getFloatTimeDomainData(bl); ra.getFloatTimeDomainData(br);
+      liveBleed.loc.push(rms(bl)); liveBleed.rem.push(rms(br));
+      if (liveBleed.loc.length > LIVE_BLEED_FRAMES) { liveBleed.loc.shift(); liveBleed.rem.shift(); }
+      if (++liveBleed.tick % 50 === 0) evalLiveBleed(other);      // every 2 s
+    }, BLEED_FRAME_MS);
+  } catch(e) {}
+}
+function evalLiveBleed(other) {
+  var L = liveBleed.loc, R = liveBleed.rem, n = L.length;
+  if (n < 150) return;
+  /* only judge once the other person has really spoken */
+  var rs = R.slice().sort(function(a, b) { return a - b; });
+  if (pct(rs, 0.95) < 0.003 || pct(rs, 0.80) < 4 * pct(rs, 0.35)) return;
+  var best = null;
+  for (var lag = 0; lag <= LIVE_BLEED_MAX_LAG; lag++) {
+    var r = analyzeBleed(L.slice(lag), R.slice(0, n - lag));
+    if (r && (!best || r.db > best.db)) best = r;
+  }
+  if (!best) return;
+  var verdict = best.db < BLEED_WARN_DB ? 'ok' : best.ratioDb <= LIVE_BLEED_FAINT_DB ? 'warn' : 'bad';
+  /* sticky: once a leak is seen it stays red until 3 clean checks in a row (6 s),
+     so a moment of silence can never flash green and unlock Record */
+  if (verdict === 'bad') liveBleed.clean = 0;
+  else if (liveBleed.state === 'bad' && ++liveBleed.clean < 3) return;
+  if (verdict === 'ok')
+    setLiveBleedUI('ok', '\u2713 Bleed check: ' + other + '\u2019s voice is not reaching your mic');
+  else if (verdict === 'warn')
+    setLiveBleedUI('warn', '\u26A0 Bleed check: ' + other + '\u2019s voice is faintly reaching your mic \u2014 lower the volume');
+  else
+    setLiveBleedUI('bad', '\u2717 ' + other + '\u2019s voice is reaching your mic \u2014 your file will have both voices. Use wired earphones (not laptop/phone speaker) and lower the volume.');
+}
+function stopLiveBleed() {
+  if (liveBleed.timer) { clearInterval(liveBleed.timer); liveBleed.timer = null; }
+  liveBleed.loc = []; liveBleed.rem = [];
+  var e = document.getElementById('bleedLive'); if (e) e.style.display = 'none';
 }
 
 function localEnvelopeFrom(samples, sampleRate) {
@@ -1085,6 +1325,8 @@ function meterTick() {
 }
 
 function stopMeter() {
+  stopLiveBleed();
+  stopSetupGate();
   if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = null; }
   if (meterCtx) { try { meterCtx.close(); } catch(e) {} meterCtx = null; }
   meterAnalyser = null;
@@ -1588,8 +1830,24 @@ function analyzeRecording(samples, sampleRate) {
     ? { pass: false, label: 'Silence', detail: silencePct.toFixed(0) + '% silent \u2014 this speaker barely spoke' }
     : { pass: true, label: 'Silence', detail: silencePct.toFixed(0) + '% silence \u2014 normal for a conversation \u2713' });
 
+  /* Background noise: raw audio cannot be cleaned, so measure it.
+     Speech level (95th pct of 40 ms frames) vs room floor (10th pct). */
+  try {
+    var nenv = localEnvelopeFrom(samples, sampleRate).filter(function(v){ return v > 0; })
+      .map(function(v){ return 20 * Math.log10(v); }).sort(function(a, b){ return a - b; });
+    if (nenv.length > 50) {
+      var nFloor = pct(nenv, 0.10), nSpeech = pct(nenv, 0.95), snr = nSpeech - nFloor;
+      checks.push(snr < NOISE_FAIL_DB
+        ? { pass: false, label: 'Background Noise', detail: 'Very noisy \u2014 voice only ' + snr.toFixed(0) + ' dB above the room noise (' + nFloor.toFixed(0) + ' dBFS). Find a quieter room.' }
+        : snr < NOISE_WARN_DB
+          ? { pass: true, label: 'Background Noise', detail: '\u26A0 Noticeable room noise \u2014 voice ' + snr.toFixed(0) + ' dB above it. Listen once.' }
+          : { pass: true, label: 'Background Noise', detail: 'Quiet room \u2014 voice ' + snr.toFixed(0) + ' dB above the noise \u2713' });
+    }
+  } catch(e) {}
+
   return { duration: duration, peakDb: peakDb, clipPct: clipPct, silencePct: silencePct, checks: checks, allPass: checks.every(function(c){return c.pass}) };
 }
+const NOISE_FAIL_DB = 15, NOISE_WARN_DB = 25;
 
 /* ====== WAVEFORM ====== */
 function drawWaveform(canvas, samples, sampleRate) {
@@ -1702,7 +1960,7 @@ function handleDataMessage(data) {
   // Security: only allow known message types
   var allowed = ['hb','startRecording','stopRecording','ready',
                  'file-offer','file-accept','file-meta','file-done','file-ack','file-abort',
-                 'upload-session','upload-done'];
+                 'upload-session','upload-done','setup'];
   if (allowed.indexOf(data.type) === -1) return;
 
   switch (data.type) {
@@ -1717,6 +1975,7 @@ function handleDataMessage(data) {
     case 'file-abort':   onFileAbort();      return;
     case 'upload-session': onUploadSession(data); return;
     case 'upload-done':    onUploadDone(data);    return;
+    case 'setup':          onPeerSetup(data);     return;
   }
 }
 
@@ -1904,6 +2163,7 @@ function onFileDone(msg) {
       ? '\u2713 Both speakers\' files are with you \u2014 SHA-256 verified, byte-for-byte match'
       : '\u2713 Both speakers\' files are with you', 'success');
     renderPeerFileBox();
+    runPairCheck();
     updateHandoffButton();
   });
 }
@@ -2321,6 +2581,7 @@ function setupMediaConn(call) {
   call.on('stream', function(remote) {
     remoteStream = remote;
     applyCallTrack(call);
+    setTimeout(startLiveBleed, 300);
     var audio = $('#remoteAudio');
     if (audio) {
       audio.srcObject = remote;
@@ -2513,12 +2774,15 @@ function onCallConnected() {
 
   // Start network quality monitoring
   startNetStats();
+  startSetupGate();
 }
 
 function handleStartRecording() {
   if (isRecording || state !== STATE.CALL_ACTIVE) return;
-  if (hpResult && hpResult.heard) {
-    if (!confirm('Loudspeaker detected.\n\nThe other speaker\'s voice will leak into your file and the recording may be rejected.\n\nRecord anyway?')) return;
+  if (!gateOpen()) {
+    renderSetupGate();
+    setStatus('Complete the setup check first \u2014 every line must be green for both speakers', 'warning');
+    return;
   }
   sendData({ type: 'startRecording' });
   startRecordingLocal();
@@ -2592,7 +2856,9 @@ function showQualityCheck(analysis, samples) {
   var rrb = $('#reRecordBtn');
   if (rrb) rrb.disabled = false;
   setupTransferCard();
+  pairBleed = null;
   updateHandoffButton();
+  if (peerWavBlob) setTimeout(runPairCheck, 0);
 
   var qnote = $('#qcCallNote');
   if (qnote) qnote.textContent = (conn && conn.open)
@@ -2648,6 +2914,84 @@ function downloadWAV() {
    annotation platform, which picks them up and loads them into
    the upload step. No download / re-upload round trip.
    ============================================================ */
+
+/* ============================================================
+   PAIR CHECK  (host, once the other speaker's file has arrived)
+   With both finished files in hand, check each one for the other
+   voice: does this file's quiet floor rise whenever the other person
+   talks (searching the playback delay, 0-1.2 s)? The same method the
+   annotation platform uses, so both places give the same answer.
+   ============================================================ */
+const PAIR_FAINT_DB = -30;     // other voice within 30 dB of own = bleed
+let pairBleed = null;          // { spk1: res, spk2: res } | null
+function wavToFloat(buf) {
+  var v = new DataView(buf), i = 12, fmt = null, dataOff = -1, dataLen = 0;
+  while (i + 8 <= v.byteLength) {
+    var id = String.fromCharCode(v.getUint8(i), v.getUint8(i+1), v.getUint8(i+2), v.getUint8(i+3)), sz = v.getUint32(i + 4, true);
+    if (id === 'fmt ') fmt = { ch: v.getUint16(i + 10, true), rate: v.getUint32(i + 12, true), bits: v.getUint16(i + 22, true) };
+    else if (id === 'data') { dataOff = i + 8; dataLen = Math.min(sz, v.byteLength - dataOff); break; }
+    i += 8 + sz + (sz & 1);
+  }
+  if (!fmt || dataOff < 0 || fmt.ch !== 1) return null;
+  var bps = fmt.bits / 8, n = Math.floor(dataLen / bps), x = new Float32Array(n);
+  for (var k = 0, o = dataOff; k < n; k++, o += bps) {
+    if (bps === 3) { var s24 = v.getUint8(o) | (v.getUint8(o+1) << 8) | (v.getInt8(o+2) << 16); x[k] = s24 / 8388608; }
+    else if (bps === 2) x[k] = v.getInt16(o, true) / 32768;
+    else return null;
+  }
+  return { x: x, rate: fmt.rate };
+}
+function pairOne(loc, rem) {
+  var best = null;
+  for (var sft = -10; sft <= 30; sft++) {           // rem frame j appears in loc at j + sft
+    var L = sft >= 0 ? loc.slice(sft) : loc;
+    var R = sft >= 0 ? rem : rem.slice(-sft);
+    var r = analyzeBleed(L, R);
+    if (r && (!best || r.db > best.db)) best = r;
+  }
+  if (!best) return null;
+  best.verdict = best.db < BLEED_WARN_DB ? 'clean' : best.ratioDb <= PAIR_FAINT_DB ? 'faint' : 'bleed';
+  return best;
+}
+function runPairCheck() {
+  if (myRole !== 'host' || !recordedSamplesCache || !peerWavBlob) return;
+  peerWavBlob.arrayBuffer().then(function(buf) {
+    var peer = wavToFloat(buf); if (!peer) return;
+    var a = localEnvelopeFrom(recordedSamplesCache, SAMPLE_RATE), b = localEnvelopeFrom(peer.x, peer.rate);
+    pairBleed = { spk1: pairOne(a, b), spk2: pairOne(b, a) };
+    renderPairCheck();
+    updateHandoffButton();
+  }).catch(function() {});
+}
+function renderPairCheck() {
+  var box = $('#qcChecks'); if (!box || !pairBleed) return;
+  var old = document.getElementById('pairCheck'); if (old) old.remove();
+  var wrap = document.createElement('div'); wrap.id = 'pairCheck';
+  [['spk1', 'Speaker 1', 'Speaker 2'], ['spk2', 'Speaker 2', 'Speaker 1']].forEach(function(t) {
+    var r = pairBleed[t[0]]; if (!r) return;
+    var ok = r.verdict !== 'bleed';
+    var d = document.createElement('div'); d.className = 'qc-item ' + (ok ? 'qc-pass' : 'qc-fail');
+    var ic = document.createElement('span'); ic.className = 'qc-icon'; ic.textContent = ok ? '\u2713' : '\u2717';
+    var tx = document.createElement('div');
+    var lb = document.createElement('div'); lb.className = 'qc-label'; lb.textContent = 'Pair Check \u2014 ' + t[1] + ' file';
+    var dt = document.createElement('div'); dt.className = 'qc-detail';
+    dt.textContent = r.verdict === 'clean' ? t[2] + '\u2019s voice not found \u2713'
+      : r.verdict === 'faint' ? 'Faint trace of ' + t[2] + ' (' + Math.abs(r.ratioDb).toFixed(0) + ' dB below) \u2014 acceptable'
+      : t[2] + '\u2019s voice is in this file (' + Math.abs(r.ratioDb).toFixed(0) + ' dB below ' + t[1] + ') \u2014 re-record with wired earphones';
+    tx.appendChild(lb); tx.appendChild(dt); d.appendChild(ic); d.appendChild(tx); wrap.appendChild(d);
+  });
+  box.appendChild(wrap);
+}
+/* Why the files must not leave this page, or null. */
+function sendBlockReason() {
+  if (window.__TEST_GATE_OFF && !window.__TEST_GATE_FORCE_ON) return null;
+  var me = myRole === 'host' ? 'Speaker 1' : 'Speaker 2', other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  if (pairBleed && pairBleed.spk1 && pairBleed.spk1.verdict === 'bleed') return 'Speaker 2\u2019s voice is in Speaker 1\u2019s file';
+  if (pairBleed && pairBleed.spk2 && pairBleed.spk2.verdict === 'bleed') return 'Speaker 1\u2019s voice is in Speaker 2\u2019s file';
+  if (bleedResult && bleedResult.verdict === 'bleed' && bleedResult.ratioDb > PAIR_FAINT_DB) return other + '\u2019s voice is in your file';
+  if (peerSetup && peerSetup.qcBleed === 'bleed' && !pairBleed) return me + '\u2019s voice was found in ' + other + '\u2019s file';
+  return null;
+}
 
 const HANDOFF_DB = 'vc_handoff';
 const HANDOFF_STORE = 'files';
@@ -2968,6 +3312,8 @@ function annotationPlatformURL() {
 
 function goToAnnotationPlatform() {
   if (!wavBlob) { setStatus('WAV not ready', 'error'); return; }
+  var why = sendBlockReason();
+  if (why) { updateHandoffButton(); setStatus('\u26D4 ' + why + ' \u2014 record again', 'error'); return; }
   var btn = $('#uploadToAnnotateBtn');
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-dark"></span> Sending...'; }
 
@@ -3002,6 +3348,12 @@ function goToAnnotationPlatform() {
 function updateHandoffButton() {
   var btn = $('#uploadToAnnotateBtn');
   if (!btn) return;
+  var why = sendBlockReason();
+  if (why) {
+    btn.disabled = true;
+    btn.textContent = '\u26D4 Cannot send \u2014 ' + why + '. Record again with wired earphones.';
+    return;
+  }
   btn.disabled = false;
   btn.innerHTML = (peerWavBlob || peerDriveFileId)
     ? '\uD83D\uDCE4 Send Both Files to Annotation Platform'
