@@ -256,6 +256,11 @@ async function loadConversations(){
         dbtn.onclick=async()=>{if(!confirm('Are you sure you want to delete "'+c.convId+'"? Drive files will also be deleted.')){return}
           try{await api({action:'deleteConversation',userId:currentUser.userId,convId:c.convId});loadConversations()}catch(e){alert(e.message)}};
         td.append(dbtn)}
+      /* work typed in this browser that the server does not have */
+      if(['Uploaded','In Progress','Rework'].includes(c.status)&&c.annotatorId===currentUser.userId){
+        const d=restoreLocal(c.convId),n=d?filledSegs(d.segs):0;
+        if(n&&!(d.saved&&c.segCount>0))td.append(el('div',{className:'warn unsaved',style:'font-size:12px;margin-top:4px;white-space:normal',
+          textContent:`⚠ ${n} of ${d.segs.length} segments are only on this computer. Open Annotate and press Save Draft.`}))}
       tb.append(tr)});
   }catch(e){$('#convEmpty').textContent=e.message;$('#convEmpty').style.display=''}}
 $('#refreshConvs').onclick=loadConversations;
@@ -1008,13 +1013,13 @@ async function openAnnotation(convId){
     $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio file'+(soloMode?'':'s')+' to begin</b><p style="margin:4px 0">The audio is not saved in this browser yet. <b>1.</b> Download '+(soloMode?'the file':'both files')+' below. <b>2.</b> Choose '+(soloMode?'it':'them')+' here. You only do this once on this computer.'+(soloMode?' This conversation was recorded with a single speaker.':'')+'</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div>'+(soloMode?'':'<div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div>')+'</div>';
     [0,1].forEach(k=>{const inp=$('#af'+k);if(!inp)return;
       inp.onchange=e=>{const f=e.target.files[0];if(!f)return;
-        const why=wrongFile(f.name,convId,k);if(why){alert(why);e.target.value='';return}
+        const why=wrongFile(f.name,convId,k);if(why&&!confirm(why+'\n\nUse this file anyway?')){e.target.value='';return}
         loadAudioForAnnotate(k,f)};
       const url=r.audioUrls&&r.audioUrls['spk'+(k+1)];
       if(url&&/^https:\/\//.test(url))inp.parentElement.insertBefore(
         el('a',{href:url,target:'_blank',rel:'noopener',className:'btn',id:'dl'+k,style:'margin:4px 0 8px;display:inline-flex',textContent:'⬇ Download Speaker '+(k+1)}),inp)});
     /* work typed since the last Save Draft (kept on every edit) */
-    const draft=(meta.conv.status==='Approved')?null:restoreLocal(convId);
+    const draft=['Approved','Submitted'].includes(meta.conv.status)?null:pickDraft(convId,segs);
     if(draft){segs=draft.segs;if(draft.ok)meta.ok=draft.ok}
     if(draft&&draft.offset!=null&&$('#offset'))$('#offset').value=draft.offset;
     /* audio this browser already has: load it without asking */
@@ -1028,11 +1033,12 @@ async function openAnnotation(convId){
   }catch(e){$('#annotateStatus').textContent='Error: '+e.message;$('#annotateStatus').className='bad'}}
 
 /* Files from Drive are named <conversation>_spk1.wav / _spk2.wav, so a swapped
-   or wrong file can be caught by name. Other names are let through. */
+   or wrong file can be caught by name. Recordings can carry another name, so
+   this asks instead of refusing. */
 function wrongFile(name,convId,k){
   const m=/^(.+)_spk([12])(?:\s*\(\d+\))?\.wav$/i.exec(name);if(!m)return '';
-  if(m[1].toLowerCase()!==String(convId).toLowerCase())return `This file belongs to "${m[1]}", but "${convId}" is open. Choose the file of ${convId}.`;
-  if(+m[2]!==k+1)return `This is the Speaker ${m[2]} file. Choose it in the Speaker ${m[2]} box.`;
+  if(m[1].toLowerCase()!==String(convId).toLowerCase())return `The file name says "${m[1]}", but "${convId}" is open.`;
+  if(+m[2]!==k+1)return `The file name says Speaker ${m[2]}, but this is the Speaker ${k+1} box.`;
   return ''}
 /* Play pressed with no audio in the page: say so instead of doing nothing */
 function audioReady(){
@@ -1324,6 +1330,24 @@ function saveLocal(){if(!currentConvId||!segs.length)return;
   try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}}
 function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem(draftKey(convId)));if(!s||!Array.isArray(s.segs)||!s.segs.length)return null;return s}catch(e){return null}}
 
+/* how many segments have anything written in them */
+const filledSegs=a=>(a||[]).filter(s=>(s.spk||[]).some(d=>d&&((d.text||'').trim()||d.emo))).length;
+const segWork=a=>JSON.stringify((a||[]).map(s=>(s.spk||[]).map(d=>[(d.text||'').trim(),(d.text||'').trim()?d.emo||'':''])));
+/* The server now holds exactly this draft (unless it was edited meanwhile) */
+function markSaved(convId,before){try{const k=draftKey(convId),v=localStorage.getItem(k);
+  if(v&&v===before)localStorage.setItem(k,JSON.stringify({...JSON.parse(v),saved:true}))}catch(e){}}
+/* Which work to open: this browser's draft or the server's? Returns the draft to use, or null for the server's. */
+function pickDraft(convId,serverSegs){
+  const d=restoreLocal(convId);if(!d)return null;
+  const mine=filledSegs(d.segs),theirs=filledSegs(serverSegs);
+  if(!theirs)return d;
+  if(!mine||d.saved)return null;                 // nothing here, or already on the server
+  if(segWork(d.segs)===segWork(serverSegs))return d;
+  const when=d.ts?new Date(d.ts).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}):'unknown time';
+  if(confirm(`${convId}: two different versions found.\n\nThis computer: ${mine} of ${d.segs.length} segments filled, last edited ${when}\nServer (last Save): ${theirs} of ${serverSegs.length} segments filled\n\nOK = continue with this computer's work\nCancel = use the server version`))return d;
+  try{localStorage.setItem('aap_old:'+draftKey(convId)+':'+Date.now(),localStorage.getItem(draftKey(convId)));localStorage.removeItem(draftKey(convId))}catch(e){}
+  return null}
+
 function ensureOpenForSave(){
   if(currentConvId&&spk[0]&&segs.length)return true;
   let last=null;try{last=sessionStorage.getItem('aap_lastConv')}catch(e){}
@@ -1334,9 +1358,10 @@ function ensureOpenForSave(){
 $('#saveAnnotation').onclick=async()=>{
   if(!ensureOpenForSave())return;
   $('#saveAnnotation').disabled=true;$('#annotateStatus').textContent='Saving...';$('#annotateStatus').className='';
-  try{const r=buildRecord(),csv=buildCsv(r);
+  try{saveLocal();const id=currentConvId,before=localStorage.getItem(draftKey(id)),r=buildRecord(),csv=buildCsv(r);
     await api({action:'saveConversation',userId:currentUser.userId,
       record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:csv,status:'In Progress'});
+    markSaved(id,before);
     $('#annotateStatus').textContent='✓ Draft saved!';$('#annotateStatus').className='ok';
   }catch(e){$('#annotateStatus').textContent='Save failed: '+e.message;$('#annotateStatus').className='bad'}
   $('#saveAnnotation').disabled=false};
@@ -1346,9 +1371,10 @@ $('#submitAnnotation').onclick=async()=>{
   if(problems().length){alert('Fix all issues first');return}
   if(!confirm('Submit for review? You will not be able to edit until the reviewer sends it back.'))return;
   $('#submitAnnotation').disabled=true;$('#annotateStatus').textContent='Submitting...';
-  try{const r=buildRecord(),csv=buildCsv(r);
+  try{saveLocal();const id=currentConvId,before=localStorage.getItem(draftKey(id)),r=buildRecord(),csv=buildCsv(r);
     await api({action:'saveConversation',userId:currentUser.userId,
       record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:csv,status:'Submitted'});
+    markSaved(id,before);
     await api({action:'submitForReview',userId:currentUser.userId,convId:currentConvId});
     $('#annotateStatus').textContent='✓ Submitted! A reviewer will check it.';$('#annotateStatus').className='ok';
   }catch(e){$('#annotateStatus').textContent='Submit failed: '+e.message;$('#annotateStatus').className='bad'}};
