@@ -186,7 +186,15 @@ function navTo(page){
   if(page==='users')loadUsers();
   if(page==='export')initExport();
 }
-$$('.sidebar button[data-page]').forEach(b=>b.onclick=()=>navTo(b.dataset.page));
+$$('.sidebar button[data-page]').forEach(b=>b.onclick=()=>{
+  /* "Upload New" clears the working state, so coming back to Annotate must
+     reopen the conversation (audio from this browser + saved typing),
+     not show the old screen with nothing behind it. */
+  if(b.dataset.page==='annotate'&&(!currentConvId||!spk[0])){
+    let last=null;try{last=sessionStorage.getItem('aap_lastConv')}catch(e){}
+    if(last){openAnnotation(last);return}
+  }
+  navTo(b.dataset.page)});
 
 /* ====== DASHBOARD ====== */
 async function loadDashboard(){
@@ -882,6 +890,7 @@ $('#uploadDriveBtn').onclick=async()=>{
 
 /* ====== ANNOTATION WORKSPACE ====== */
 async function openAnnotation(convId){
+  try{sessionStorage.setItem('aap_lastConv',convId)}catch(e){}
   currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
   $('#annotateTitle').textContent='Annotate: '+convId;$('#annotateStatus').textContent='Loading...';
   if(spk[0]&&spk[1]&&meta.conv.id===convId&&!(soloMode&&spk[1]&&!spk[1].silent)){
@@ -1221,8 +1230,15 @@ function saveLocal(){if(!currentConvId||!segs.length)return;
   try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}}
 function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem(draftKey(convId)));if(!s||!Array.isArray(s.segs)||!s.segs.length)return null;return s}catch(e){return null}}
 
+function ensureOpenForSave(){
+  if(currentConvId&&spk[0]&&segs.length)return true;
+  let last=null;try{last=sessionStorage.getItem('aap_lastConv')}catch(e){}
+  $('#annotateStatus').className='bad';
+  if(last){$('#annotateStatus').textContent='Reopening '+last+' — your typed work is kept in this browser. Click Save again once it has loaded.';openAnnotation(last)}
+  else $('#annotateStatus').textContent='No conversation is open — open it from My Work.';
+  return false}
 $('#saveAnnotation').onclick=async()=>{
-  if(!currentConvId){alert('No conversation is open');return}
+  if(!ensureOpenForSave())return;
   $('#saveAnnotation').disabled=true;$('#annotateStatus').textContent='Saving...';$('#annotateStatus').className='';
   try{const r=buildRecord(),csv=buildCsv(r);
     await api({action:'saveConversation',userId:currentUser.userId,
@@ -1232,6 +1248,7 @@ $('#saveAnnotation').onclick=async()=>{
   $('#saveAnnotation').disabled=false};
 
 $('#submitAnnotation').onclick=async()=>{
+  if(!ensureOpenForSave())return;
   if(problems().length){alert('Fix all issues first');return}
   if(!confirm('Submit for review? You will not be able to edit until the reviewer sends it back.'))return;
   $('#submitAnnotation').disabled=true;$('#annotateStatus').textContent='Submitting...';
