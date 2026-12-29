@@ -851,15 +851,34 @@ $('#applyOff').onclick=()=>{if(confirm('This will rebuild all cuts. Continue?'))
 const b64=u=>new Promise(r=>{const f=new FileReader();f.onload=()=>r(f.result.split(',')[1]);f.readAsDataURL(new Blob([u]))});
 const CHUNK=4*1024*1024;
 
-/* Is this ID already used? Checks the exact ID and its upper/lower-case forms. */
+/* Is this ID already used? Checks the exact ID and its usual upper/lower-case
+   spellings (conv-003, CONV-003, Ml-CONV-003). */
 async function idTaken(id){
-  const forms=[...new Set([id,id.toUpperCase(),id.toLowerCase()])];
-  for(const f of forms){
+  const U=id.toUpperCase(),forms=[...new Set([id,U,id.toLowerCase(),U[0]+U.slice(1).replace(/^[A-Z]+/,m=>m.toLowerCase())])];
+  const hit=await Promise.all(forms.map(async f=>{
     try{const r=await api({action:'getConversation',userId:currentUser.userId,convId:f},2);
-      if(r&&r.conversation)return{convId:f,status:r.conversation.status,annotatorId:r.conversation.annotatorId}}
-    catch(e){if(!/not found/i.test(e.message))throw e}
-  }
-  return null}
+      return r&&r.conversation?{convId:f,status:r.conversation.status,annotatorId:r.conversation.annotatorId}:null}
+    catch(e){if(!/not found/i.test(e.message))throw e;return null}}));
+  return hit.find(Boolean)||null}
+/* ====== TWO TEAMS, ONE ID ======
+   The same conversation can be recorded or annotated twice (in-house and
+   vendor). The second one never replaces the first: it gets the next free
+   name, CONV-003 -> CONV-003-V2 -> CONV-003-V3, with its own audio files. */
+async function freeId(id){
+  const base=id.replace(/-V\d+$/i,'').slice(0,55);
+  for(let n=2;n<100;n++){const c=base+'-V'+n;if(!await idTaken(c))return c}
+  throw new Error('No free name left for '+base)}
+async function uploadAudio(language,convId,onProg){
+  const files=[[1,new Uint8Array(await spk[0].file.arrayBuffer())]];
+  if(!soloMode&&spk[1]&&spk[1].file)files.push([2,new Uint8Array(await spk[1].file.arrayBuffer())]);
+  const all=files.reduce((a,f)=>a+f[1].length,0),out={};let done=0;
+  for(const [n,data] of files){
+    const name=`${convId}_spk${n}.wav`;
+    const{id}=await api({action:'startUpload',userId:currentUser.userId,language,conv:convId,name,size:data.length});
+    for(let o=0;o<data.length;o+=CHUNK){
+      const part=data.subarray(o,o+CHUNK),r=await api({action:'chunk',id,offset:o,data:await b64(part)});
+      if(r.fileId)out['spk'+n]=r.fileId;done+=part.length;onProg(name,done/all)}}
+  return out}
 /* Typed work saved in this browser under ANOTHER ID for these very same
    audio files (e.g. typed under a wrong ID): offer to carry it to this ID. */
 async function sameAudio(a,b){
@@ -912,33 +931,29 @@ $('#uploadDriveBtn').onclick=async()=>{
   updateUploadSteps(3);
   $('#uploadDriveBtn').disabled=true;$('#uploadProg').style.display='';$('#uploadMsg').className='';
   try{
-    /* One ID = one conversation. Uploading a different recording under an
-       existing ID silently replaced that conversation's speakers/status and
-       later overwrote its annotation. Refuse it here. */
     $('#uploadMsg').textContent='Checking the Conversation ID...';
-    const dup=await idTaken(c.id);
-    if(dup){$('#uploadMsg').className='bad';
-      $('#uploadMsg').textContent=`⛔ Conversation ID "${dup.convId}" already exists (status: ${dup.status||'?'}, annotator: ${dup.annotatorId||'?'}). Every recording needs its own ID — check the real ID of this recording and type that.`;
-      updateUploadSteps(2);$('#uploadDriveBtn').disabled=false;$('#uploadProg').style.display='none';return}
-    await offerDraftMove(c.id);
-    const files=[[c.id+'_spk1.wav',new Uint8Array(await spk[0].file.arrayBuffer())]];
-    if(!soloMode&&spk[1]&&spk[1].file)files.push([c.id+'_spk2.wav',new Uint8Array(await spk[1].file.arrayBuffer())]);
-    if(preUploadedSpk2.fileId&&preUploadedSpk2.convId===c.id){
-      uploadedFileIds.spk2=preUploadedSpk2.fileId;   // already on Drive
-    }
-    const all=files.reduce((a,f)=>a+f[1].length,0);let done=0;
-    for(const [name,data] of files){
-      $('#uploadMsg').textContent='Uploading: '+name+' ...';
-      const{id}=await api({action:'startUpload',userId:currentUser.userId,language:c.language,conv:c.id,name,size:data.length});
-      let lastFileId='';
-      for(let o=0;o<data.length;o+=CHUNK){
-        const part=data.subarray(o,o+CHUNK);
-        const r=await api({action:'chunk',id,offset:o,data:await b64(part)});
-        if(r.fileId)lastFileId=r.fileId;done+=part.length;$('#uploadProg').value=done/all}
-      if(name.includes('spk1'))uploadedFileIds.spk1=lastFileId;
-      else uploadedFileIds.spk2=lastFileId}
+    const typedId=c.id,dup=await idTaken(typedId);let note='',again=false;
+    if(dup){
+      if(dup.annotatorId===currentUser.userId&&await cachedAudioMatches(dup.convId)===true){
+        if(confirm(`You already uploaded this same recording as "${dup.convId}".\n\nOK = open it and continue\nCancel = upload it again as a separate conversation`)){
+          updateUploadSteps(2);$('#uploadDriveBtn').disabled=false;$('#uploadProg').style.display='none';$('#uploadMsg').textContent='';
+          spk=[null,null];openAnnotation(dup.convId);return}
+        again=true}
+      c.id=await freeId(dup.convId);
+      note=`"${dup.convId}" already exists (${dup.annotatorId||'?'}, ${dup.status||'?'}). It was not changed. This recording is saved separately as "${c.id}".`}
+    if(!again)await offerDraftMove(c.id);
+    if(preUploadedSpk2.fileId&&preUploadedSpk2.convId===typedId){
+      uploadedFileIds.spk2=preUploadedSpk2.fileId;preUploadedSpk2.convId=c.id}   // already on Drive
+    for(let turn=0;;turn++){
+      const got=await uploadAudio(c.language,c.id,(name,f)=>{$('#uploadMsg').textContent=(note?note+' ':'')+'Uploading: '+name+' ...';$('#uploadProg').value=f});
+      Object.assign(uploadedFileIds,got);
+      /* another team may have taken the same ID while this was uploading */
+      const now=await idTaken(c.id);if(!now||turn>2)break;
+      const old=c.id;c.id=await freeId(old);if(preUploadedSpk2.convId===old)preUploadedSpk2.convId=c.id;
+      note=`"${old}" was just taken by someone else (${now.annotatorId||'?'}). This recording is saved separately as "${c.id}".`}
     currentConvId=c.id;
     cacheLoadedAudio(c.id);
+    srv={id:c.id,sig:null,status:'Uploaded'};idNote=note?{id:c.id,text:note}:null;
     // Save conversation record
     await api({action:'saveConversation',userId:currentUser.userId,
       record:{conversation:c,
@@ -947,10 +962,10 @@ $('#uploadDriveBtn').onclick=async()=>{
       spk1FileId:uploadedFileIds.spk1,
       spk2FileId:preUploadedSpk2.fileId&&preUploadedSpk2.convId===c.id?preUploadedSpk2.fileId
                  :(soloMode?'':uploadedFileIds.spk2),status:'Uploaded'});
-    $('#uploadMsg').className='ok';$('#uploadMsg').textContent='✓ Upload complete! Opening annotation page...';
+    $('#uploadMsg').className='ok';$('#uploadMsg').textContent='✓ Upload complete! '+(note?note+' ':'')+'Opening annotation page...';
     // Show annotate nav
     $('#navAnnotate').style.display='';
-    setTimeout(()=>openAnnotation(c.id),1500);
+    {const id=c.id;setTimeout(()=>openAnnotation(id),note?3500:1500)}
   }catch(e){$('#uploadMsg').className='bad';$('#uploadMsg').textContent='✗ '+e.message}
   $('#uploadDriveBtn').disabled=false};
 
@@ -966,7 +981,8 @@ async function openAnnotation(convId){
       /* cuts were made with this offset, so use the same one */
       if(draft.offset!=null&&+draft.offset!==+$('#offset').value){$('#offset').value=draft.offset;applyOffset(true)}
       saveLocal()}
-    $('#annotateStatus').textContent=draft?'✓ Audio loaded — your saved work is back.':'Audio loaded. Start annotating below.';$('#annotateStatus').className='ok';
+    $('#annotateStatus').textContent=(draft?'✓ Audio loaded — your saved work is back.':'Audio loaded. Start annotating below.')
+      +(idNote&&idNote.id===convId?' ⚠ '+idNote.text:'');$('#annotateStatus').className='ok';
     setupAnnotateWorkspace();return}
   try{
     /* start clean: nothing from a previously opened conversation carries over */
@@ -978,6 +994,7 @@ async function openAnnotation(convId){
     const r=await api({action:'getConversation',userId:currentUser.userId,convId});
     if(currentConvId!==convId)return;
     meta.conv={...r.conversation,id:convId,language:r.conversation.language};
+    srv={id:convId,sig:null,status:r.conversation.status};
     /* A solo conversation stores one Speakers row and leaves spk2FileId
        empty, so either signal identifies it. Both are required to be
        meaningful before trusting them, so a malformed response cannot
@@ -997,7 +1014,9 @@ async function openAnnotation(convId){
     else if(rows.length===1){meta.spk=[spkFromSheet(rows[0]),{country:'India'}]}
     if(r.hasAnnotation){
       const ann=await api({action:'getAnnotation',userId:currentUser.userId,convId});
+      if(currentConvId!==convId)return;
       if(ann.annotation){
+        srv.sig=sigOf(ann.annotation.segments);
         if(ann.annotation.segments)segs=ann.annotation.segments.map(s=>({
           start:s.start,checked:true,...(s.needsCheck?{split:true}:{}),
           /* a speaker with no text is left out of the saved record, so place
@@ -1408,15 +1427,23 @@ function cacheLoadedAudio(convId){[0,1].forEach(k=>{const w=spk[k];if(w&&w.file&
 
 function draftKey(convId){return 'aap:'+((currentUser&&currentUser.userId)||'')+':'+convId}
 function saveLocal(){if(!currentConvId||!segs.length)return;
-  try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}}
+  try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now(),
+    ...(srv.id===currentConvId?{base:srv.sig}:{})}))}catch(e){}}
 function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem(draftKey(convId)));if(!s||!Array.isArray(s.segs)||!s.segs.length)return null;return s}catch(e){return null}}
 
 /* how many segments have anything written in them */
 const filledSegs=a=>(a||[]).filter(s=>(s.spk||[]).some(d=>d&&((d.text||'').trim()||d.emo))).length;
 const segWork=a=>JSON.stringify((a||[]).map(s=>(s.spk||[]).map(d=>[(d.text||'').trim(),(d.text||'').trim()?d.emo||'':''])));
-/* The server now holds exactly this draft (unless it was edited meanwhile) */
-function markSaved(convId,before){try{const k=draftKey(convId),v=localStorage.getItem(k);
-  if(v&&v===before)localStorage.setItem(k,JSON.stringify({...JSON.parse(v),saved:true}))}catch(e){}}
+/* Short fingerprint of a saved annotation, to notice that someone else changed it */
+function sigOf(a){const t=JSON.stringify((a||[]).map(s=>[+s.start,+s.end,(s.speakers||[]).map(d=>[+d.speaker,d.emotion||'',d.text||'',d.normalised||''])]));
+  let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<t.length;i++){const c=t.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}
+  return t.length+'.'+(h1>>>0).toString(36)+(h2>>>0).toString(36)}
+/* The server version this page's work is based on. sig null = nothing saved there yet */
+let srv={id:null,sig:null,status:''},idNote=null;
+const LOCKED=['Submitted','Under Review','Approved'];
+/* The server now holds this draft (unless it was edited meanwhile) */
+function markSaved(convId,before,sig){try{const k=draftKey(convId),v=localStorage.getItem(k);
+  if(v)localStorage.setItem(k,JSON.stringify({...JSON.parse(v),base:sig,...(v===before?{saved:true}:{})}))}catch(e){}}
 /* Which work to open: this browser's draft or the server's? Returns the draft to use, or null for the server's. */
 function pickDraft(convId,serverSegs){
   const d=restoreLocal(convId);if(!d)return null;
@@ -1424,8 +1451,10 @@ function pickDraft(convId,serverSegs){
   if(!theirs)return d;
   if(!mine||d.saved)return null;                 // nothing here, or already on the server
   if(segWork(d.segs)===segWork(serverSegs))return d;
+  if('base' in d&&d.base===srv.sig)return d;     // my own newer typing on top of what is saved there
   const when=d.ts?new Date(d.ts).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}):'unknown time';
-  if(confirm(`${convId}: two different versions found.\n\nThis computer: ${mine} of ${d.segs.length} segments filled, last edited ${when}\nServer (last Save): ${theirs} of ${serverSegs.length} segments filled\n\nOK = continue with this computer's work\nCancel = use the server version`))return d;
+  if(confirm(`${convId}: two different versions found.\n\nThis computer: ${mine} of ${d.segs.length} segments filled, last edited ${when}\nServer (last Save): ${theirs} of ${serverSegs.length} segments filled\n\nOK = continue with this computer's work${'base' in d?' (it will be saved as a separate copy)':''}\nCancel = use the server version`)){
+    if('base' in d)srv.sig=d.base;return d}
   try{localStorage.setItem('aap_old:'+draftKey(convId)+':'+Date.now(),localStorage.getItem(draftKey(convId)));localStorage.removeItem(draftKey(convId))}catch(e){}
   return null}
 
@@ -1436,14 +1465,39 @@ function ensureOpenForSave(){
   if(last){$('#annotateStatus').textContent='Reopening '+last+' — your typed work is kept in this browser. Click Save again once it has loaded.';openAnnotation(last)}
   else $('#annotateStatus').textContent='No conversation is open — open it from My Work.';
   return false}
+async function saveWork(status){
+  saveLocal();
+  let id=currentConvId,ids=null,note='';
+  const ask=a=>api({action:a,userId:currentUser.userId,convId:id}).catch(e=>{if(/not found/i.test(e.message))return null;throw e});
+  const [gc,ga]=await Promise.all([ask('getConversation'),ask('getAnnotation')]);
+  const base=srv.id===id?srv:{sig:null,status:''},theirs=ga&&ga.annotation?sigOf(ga.annotation.segments):null;
+  const gone=!gc,changed=theirs!==null&&theirs!==base.sig&&theirs!==sigOf(buildRecord().segments),
+    locked=gc&&LOCKED.includes(gc.conversation.status)&&!LOCKED.includes(base.status);
+  if(gone||changed||locked){
+    /* deleted meanwhile: same ID again with its audio. Otherwise: a separate copy */
+    const nid=gone?id:await freeId(id);
+    ids=await uploadAudio(meta.conv.language,nid,(n,f)=>{$('#annotateStatus').textContent=(gone?`"${id}" is no longer on the server. Uploading it again`:`Someone else has saved "${id}". Saving your work separately as "${nid}"`)+' ... '+Math.round(f*100)+'%'});
+    if(soloMode&&gc&&gc.audioUrls&&gc.audioUrls.spk2)ids.spk2=(/[?&]id=([\w-]+)/.exec(gc.audioUrls.spk2)||[])[1]||'';
+    if(currentConvId!==id)throw new Error('another conversation was opened while saving. Open '+id+' and save again');
+    if(!gone){
+      note=`Someone else had already saved "${id}", so it was left unchanged. Your work is in "${nid}".`;
+      localStorage.removeItem(draftKey(id));
+      meta.conv.id=nid;if(meta.conv.convId)meta.conv.convId=nid;currentConvId=nid;
+      try{sessionStorage.setItem('aap_lastConv',nid)}catch(e){}
+      $('#annotateTitle').textContent='Annotate: '+nid;cacheLoadedAudio(nid)}
+    id=nid;srv={id,sig:null,status:''};saveLocal()}
+  const before=localStorage.getItem(draftKey(id)),r=buildRecord();
+  await api({action:'saveConversation',userId:currentUser.userId,
+    record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:buildCsv(r),status,...(ids?{spk1FileId:ids.spk1,spk2FileId:ids.spk2||''}:{})});
+  const sig=sigOf(r.segments);srv={id,sig,status};meta.conv.status=status;
+  markSaved(id,before,sig);
+  return note}
+
 $('#saveAnnotation').onclick=async()=>{
   if(!ensureOpenForSave())return;
   $('#saveAnnotation').disabled=true;$('#annotateStatus').textContent='Saving...';$('#annotateStatus').className='';
-  try{saveLocal();const id=currentConvId,before=localStorage.getItem(draftKey(id)),r=buildRecord(),csv=buildCsv(r);
-    await api({action:'saveConversation',userId:currentUser.userId,
-      record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:csv,status:'In Progress'});
-    markSaved(id,before);
-    $('#annotateStatus').textContent='✓ Draft saved!';$('#annotateStatus').className='ok';
+  try{const note=await saveWork('In Progress');
+    $('#annotateStatus').textContent='✓ Draft saved! '+note;$('#annotateStatus').className='ok';
   }catch(e){$('#annotateStatus').textContent='Save failed: '+e.message;$('#annotateStatus').className='bad'}
   $('#saveAnnotation').disabled=false};
 
@@ -1452,12 +1506,9 @@ $('#submitAnnotation').onclick=async()=>{
   if(problems().length){alert('Fix all issues first');return}
   if(!confirm('Submit for review? You will not be able to edit until the reviewer sends it back.'))return;
   $('#submitAnnotation').disabled=true;$('#annotateStatus').textContent='Submitting...';
-  try{saveLocal();const id=currentConvId,before=localStorage.getItem(draftKey(id)),r=buildRecord(),csv=buildCsv(r);
-    await api({action:'saveConversation',userId:currentUser.userId,
-      record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:csv,status:'Submitted'});
-    markSaved(id,before);
+  try{const note=await saveWork('Submitted');
     await api({action:'submitForReview',userId:currentUser.userId,convId:currentConvId});
-    $('#annotateStatus').textContent='✓ Submitted! A reviewer will check it.';$('#annotateStatus').className='ok';
+    $('#annotateStatus').textContent='✓ Submitted! A reviewer will check it. '+note;$('#annotateStatus').className='ok';
   }catch(e){$('#annotateStatus').textContent='Submit failed: '+e.message;$('#annotateStatus').className='bad'}};
 
 /* ====== DATA PREVIEW ====== */
