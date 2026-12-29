@@ -42,8 +42,11 @@ function toast(text,cls){
 /* While an upload or a save runs, the page's audio, text and ID belong to that
    conversation. Opening another one then used to mix the two. */
 let busyJob='';
-function busyBlock(){if(!busyJob)return false;toast(busyJob+' Please wait until it finishes.','warn');return true}
-addEventListener('beforeunload',e=>{if(busyJob){e.preventDefault();e.returnValue=''}});
+/* again = what to do by itself once an automatic save is through */
+function busyBlock(again){if(!busyJob)return false;
+  if(autoRun&&again){toast('Saving your work first...');autoRun.then(again);return true}
+  toast(busyJob+' Please wait until it finishes.','warn');return true}
+addEventListener('beforeunload',e=>{if(busyJob&&!autoRun){e.preventDefault();e.returnValue=''}});
 /* An unexpected error must not look like a dead page */
 function onCrash(m){m=String(m||'');
   if(/ResizeObserver|Script error|AbortError|interrupted by|play\(\)|NotAllowedError/i.test(m))return;
@@ -160,12 +163,13 @@ $('#adminLoginBtn').onclick=async()=>{
 $('#adminLoginCode').onkeydown=e=>{if(e.key==='Enter')$('#adminLoginBtn').click()};
 
 // Logout
-$('#logoutBtn').onclick=()=>{if(busyBlock())return;
+$('#logoutBtn').onclick=()=>logout();
+function logout(tried){if(!tried)autoSave('leave');if(busyBlock(()=>logout(true)))return;
   /* the next person on this computer must start clean */
   if(currentConvId&&segs.length)saveLocal();
   openSeq++;upOpen=false;resetAudio();spk=[null,null];currentConvId=null;srv={id:null,sig:null,status:''};idNote=null;longUndo=null;
   for(const k in pageData)delete pageData[k];for(const k in pageTurn)pageTurn[k]++;
-  try{sessionStorage.removeItem('aap_lastConv')}catch(e){}$('#navAnnotate').style.display='none';$('#dataViewer').style.display='none';
+  try{for(const k of ['aap_lastConv','aap_page','aap_seg'])sessionStorage.removeItem(k)}catch(e){}$('#navAnnotate').style.display='none';$('#dataViewer').style.display='none';
   currentUser=null;userLanguage='';selectedLoginLang='';localStorage.removeItem('aap_userId');localStorage.removeItem('aap_userLang');localStorage.removeItem('aap_adminCode');$('#app').style.display='none';$('#loginPage').style.display='flex';$('#langSelectText').textContent='Choose your language...';$('#langSelectBtn').classList.remove('has-val')};
 
 // Auto-login
@@ -197,7 +201,13 @@ function showApp(){
   const sel=$('#filterLang');sel.innerHTML='<option value="">All Languages</option>';
   if(isAdmin){Object.keys(LANGS).forEach(l=>sel.append(el('option',{value:l,textContent:l})))}
   else{sel.innerHTML=`<option value="${userLanguage}">${userLanguage}</option>`;sel.disabled=true}
+  let back=null;try{if(sessionStorage.getItem('aap_page')==='annotate'&&!sessionStorage.getItem('aap_back'))back=sessionStorage.getItem('aap_lastConv');
+    sessionStorage.removeItem('aap_back')}catch(e){}
   navTo('dashboard');
+  /* refreshed while annotating: open the same conversation at the same segment.
+     The mark stays if that very step breaks the page, so it cannot loop. */
+  if(back){try{sessionStorage.setItem('aap_back','1');backSeg=+sessionStorage.getItem('aap_seg')||0}catch(e){}
+    openAnnotation(back).finally(()=>setTimeout(()=>{try{sessionStorage.removeItem('aap_back')}catch(e){}},3000))}
   /* fetch My Work in the background so it opens at once */
   setTimeout(()=>{if(!currentUser)return;const q=convQuery();if(!pageData[q.key])api(q.body).then(r=>{if(!pageData[q.key]&&currentUser&&q.body.userId===currentUser.userId)pageData[q.key]={r,j:JSON.stringify(r)}}).catch(()=>{})},400);
 }
@@ -217,8 +227,11 @@ document.addEventListener('click',e=>{
     $('#helpPanel').style.display='none'});
 
 /* ====== NAVIGATION ====== */
-function navTo(page){
+function navTo(page,tried){
   const was=[...$$('.page')].find(p=>p.style.display!=='none');
+  if(was&&was.id==='pg-annotate'&&page!=='annotate'&&!tried)autoSave('leave');
+  if(page==='upload'&&autoRun&&!upOpen){busyBlock(()=>navTo('upload',true));return}
+  try{sessionStorage.setItem('aap_page',page)}catch(e){}
   $$('.page').forEach(p=>p.style.display='none');
   const pg=$('#pg-'+page);if(pg)pg.style.display='';
   $$('.sidebar button').forEach(b=>b.classList.toggle('on',b.dataset.page===page));
@@ -320,7 +333,7 @@ function drawConversations(r){
       if(['Uploaded','In Progress','Rework'].includes(c.status)&&c.annotatorId===currentUser.userId){
         const d=restoreLocal(c.convId),n=d?filledSegs(d.segs):0;
         if(n&&!(d.saved&&c.segCount>0))cell.append(el('div',{className:'warn unsaved',style:'font-size:12px;margin-top:4px;white-space:normal',
-          textContent:`⚠ ${n} of ${d.segs.length} segments are only on this computer. Open Annotate and press Save Draft.`}))}
+          textContent:`⚠ ${n} of ${d.segs.length} segments are only on this computer. Press Annotate: they will be saved by themselves.`}))}
       tb.append(tr)});
   labelCells($('#convTable'))}
 $('#refreshConvs').onclick=loadConversations;
@@ -667,9 +680,9 @@ function levels(x){const h=Math.round(FR*rules.rate),n=Math.floor(x.length/h),db
   const floor=pct(db,.1),loud=pct(db,.95);return{db,pk,clip,floor,loud,thr:floor+.3*(loud-floor)}}
 
 /* ====== UPLOAD PAGE ====== */
-let upOpen=false,openSeq=0;   // upOpen: the shared audio state belongs to the Upload page
+let backSeg=0,upOpen=false,openSeq=0;   // upOpen: the shared audio state belongs to the Upload page
 function initUpload(){
-  openSeq++;upOpen=true;resetAudio();uploadedFileIds={};currentConvId=null;
+  openSeq++;upOpen=true;resetAudio();uploadedFileIds={};currentConvId=null;savedLen=0;
   /* nothing from the previous conversation may reach this upload: a leftover
      Speaker 2 used to count as "both files loaded" */
   spk=[null,null];preUploadedSpk2={fileId:'',convId:''};$('#f0').value='';$('#f1').value='';
@@ -700,13 +713,20 @@ function buildConvForm(){
   }
   formField(box,c,'dialect','Dialect / Region (optional)');
   formField(box,c,'id','Conversation ID * (e.g. HI-CONV-001)');
+  const nx=nextId();if(nx&&!c.id){const b=el('button',{type:'button',id:'nextIdBtn',textContent:'Use next: '+nx});
+    b.onclick=()=>{const i=box.querySelector('[data-f=id]');i.value=nx;i.oninput();b.remove()};box.lastChild.append(b)}
   formField(box,c,'topic','Topic * (write the subject of conversation)');
   formField(box,c,'date','Recording Date',null,'date');
   c.format=FORMATS[2]; // Always Paired (both spoken + normalised) as per client SOP
 }
 function buildSpkForms(){
   for(const k of [0,1]){const box=$('#spkForm'+k);box.innerHTML='';const s=meta.spk[k];
-    formField(box,s,'userId','Speaker ID * (do not use real name)');
+    const idBox=formField(box,s,'userId','Speaker ID * (do not use real name)'),P=people();
+    if(!s.native&&!s.age)s.native=meta.conv.language||'';   // almost always the same; can be changed
+    if(Object.keys(P).length){const dl=el('datalist',{id:'people'+k},...Object.keys(P).reverse().map(v=>el('option',{value:v})));box.append(dl);idBox.setAttribute('list','people'+k)}
+    idBox.onchange=()=>{const v=people()[idBox.value.trim()];if(!v)return;let n=0;
+      for(const f of ['age','gender','state','country','native']){const i=box.querySelector('[data-f="'+f+'"]');if(i&&v[f]&&(!i.value||f==='native'||f==='country')){i.value=v[f];i.oninput();n++}}
+      if(n)toast('Details of '+idBox.value.trim()+' filled in from last time. Please check them.','ok')};
     formField(box,s,'age','Age *');
     formField(box,s,'gender','Gender *',['Male','Female','Other']);
     formField(box,s,'native','Mother Tongue *',Object.keys(LANGS));
@@ -716,8 +736,8 @@ function formField(box,obj,key,label,opts,type){
   const wrap=el('div');const lab=el('label',{textContent:label});let inp;
   if(opts){inp=el('select',{},el('option',{value:'',textContent:'-- Select --'}),...opts.map(o=>el('option',{value:o,textContent:o})))}
   else inp=el('input',{type:type||'text'});
-  inp.value=obj[key]||'';inp.oninput=()=>{obj[key]=inp.value;saveLocal()};
-  wrap.append(lab,inp);box.append(wrap)}
+  inp.dataset.f=key;inp.value=obj[key]||'';inp.oninput=()=>{obj[key]=inp.value;saveLocal()};
+  wrap.append(lab,inp);box.append(wrap);return inp}
 
 /* ====== AUDIO LOAD ====== */
 async function loadAudio(k,file){
@@ -737,8 +757,50 @@ async function loadAudio(k,file){
   }catch(e){if(stale())return;line('✗ '+e.message,'bad')}
   if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
   if(spk[0]&&spk[1])onBothLoaded()}
-$('#f0').onchange=e=>loadAudio(0,e.target.files[0]);
-$('#f1').onchange=e=>loadAudio(1,e.target.files[0]);
+/* Both files can be chosen together, and "_spk1/_spk2" in the name decides the box */
+const spkOfName=n=>{const m=/[_-]spk([12])(?:\s*\(\d+\))?\.wav$/i.exec(n||'');return m?+m[1]-1:-1};
+async function pickFiles(k,list){
+  const f=[...list];if(!f.length)return;
+  if(f.length>2){alert('Choose two files only: one for each speaker.');return}
+  if(soloMode||(f.length===1&&(spkOfName(f[0].name)<0||spkOfName(f[0].name)===k))){fillId(f[0].name);return loadAudio(k,f[0])}
+  if(f.length===1){const o=1-k;toast(`"${f[0].name}" is Speaker ${o+1}'s file, so it was put in the Speaker ${o+1} box.`,'ok');$('#f'+k).value='';fillId(f[0].name);return loadAudio(o,f[0])}
+  if(spkOfName(f[0].name)===1||spkOfName(f[1].name)===0)f.reverse();
+  fillId(f[0].name);await loadAudio(0,f[0]);await loadAudio(1,f[1]);
+  if(spkOfName(f[0].name)<0)toast(`Check: Speaker 1 = ${f[0].name}, Speaker 2 = ${f[1].name}`,'warn')}
+$('#f0').onchange=e=>pickFiles(0,e.target.files);
+$('#f1').onchange=e=>pickFiles(1,e.target.files);
+function setField(box,key,v){const i=document.querySelector(box+' [data-f="'+key+'"]');if(i&&!i.value&&v){i.value=v;i.oninput();return true}return false}
+/* <conversation>_spk1.wav carries its ID */
+const idOfName=n=>{const m=/^([\w-]{3,60})_spk[12](?:\s*\(\d+\))?\.wav$/i.exec(n||'');return m&&/\d/.test(m[1])?m[1]:''};
+function fillId(name){const id=idOfName(name),i=document.querySelector('#convForm [data-f=id]');
+  if(id&&i&&(!i.value||i.value===fillId.last)){i.value=fillId.last=id;i.oninput()}}
+/* the next number after this person's last conversation: offered, never filled in by itself */
+function nextId(){
+  let best=null;for(const k in pageData)for(const c of pageData[k].r.conversations||[]){
+    if(c.annotatorId!==currentUser.userId||(userLanguage&&c.language!==userLanguage))continue;
+    const m=/^(.*?)(\d+)$/.exec(String(c.convId).replace(/-V\d+$/i,''));if(!m)continue;
+    if(!best||+m[2]>best.n)best={pre:m[1],n:+m[2],w:m[2].length}}
+  return best?best.pre+String(best.n+1).padStart(best.w,'0'):''}
+/* people already entered on this computer: typing their ID brings the rest */
+const people=()=>{try{return JSON.parse(localStorage.getItem('aap_people'))||{}}catch(e){return{}}};
+function rememberPeople(){try{const P=people();(soloMode?meta.spk.slice(0,1):meta.spk).forEach(s=>{if(s.userId&&s.age)P[s.userId]={age:s.age,gender:s.gender,native:s.native,state:s.state,country:s.country}});
+  localStorage.setItem('aap_people',JSON.stringify(Object.fromEntries(Object.entries(P).slice(-200))))}catch(e){}}
+/* what must be filled before an upload (a blank Topic used to block Submit later, with no place left to type it) */
+const NEED={userId:'Speaker ID',age:'Age',gender:'Gender',native:'Mother Tongue',state:'State',country:'Country'};
+function missingDetails(){const out=[],c=meta.conv;
+  for(const [k,n] of [['language','Language'],['id','Conversation ID'],['topic','Topic']])if(!String(c[k]||'').trim())out.push({box:'#convForm',f:k,name:n});
+  (soloMode?meta.spk.slice(0,1):meta.spk).forEach((s,k)=>{for(const f in NEED)if(!String(s[f]||'').trim())out.push({box:'#spkForm'+k,f,name:`Speaker ${k+1}: ${NEED[f]}`})});
+  return out}
+function showField(m){const i=document.querySelector(m.box+' [data-f="'+m.f+'"]');if(!i)return;
+  i.scrollIntoView({behavior:'smooth',block:'center'});i.focus({preventScroll:true});i.classList.add('need');setTimeout(()=>i.classList.remove('need'),4000)}
+/* the same fields on the Annotate page, only when an older upload lacks them */
+function renderFix(){const box=$('#fixDetails');if(!box)return;box.innerHTML='';box.style.display='none';
+  if(LOCKED.includes(meta.conv.status))return;const L=missingDetails().filter(m=>m.f!=='id'&&m.f!=='language');if(!L.length)return;
+  box.append(el('h2',{textContent:'Details still missing'}));
+  for(const b of ['#convForm','#spkForm0','#spkForm1']){const mine=L.filter(m=>m.box===b);if(!mine.length)continue;
+    const g=el('div',{className:'form-grid'});box.append(g);
+    mine.forEach(m=>formField(g,b==='#convForm'?meta.conv:meta.spk[+b.slice(-1)],m.f,m.name+' *',m.f==='gender'?['Male','Female','Other']:m.f==='native'?Object.keys(LANGS):null))}
+  box.querySelectorAll('input,select').forEach(i=>i.addEventListener('input',checksSoon));box.style.display=''}
 
 $('#soloMode')?.addEventListener('change',e=>{
   soloMode=e.target.checked;applySoloUI();
@@ -783,7 +845,13 @@ async function pickUpHandoff(){
        :rec.spk2FileId?'Speaker 2 ki file pehle hi Drive pe chadh chuki hai. Sirf Speaker 1 upload hogi.'
                :'Ek speaker ki WAV load ho rahi hai (single-speaker mode).')}
   preUploadedSpk2={fileId:rec.spk2FileId||'',convId:rec.convId||''};
-  if(rec.convId&&meta.conv&&!meta.conv.id)meta.conv.id=rec.convId;
+  if(rec.convId&&meta.conv&&!meta.conv.id){meta.conv.id=rec.convId;setField('#convForm','id',rec.convId)}
+  /* the recorder's own profile and the partner's name are already known */
+  if(rec.spk1.speaker&&!/^spk\d$/.test(rec.spk1.speaker)&&setField('#spkForm0','userId',rec.spk1.speaker)){
+    document.querySelector('#spkForm0 [data-f=userId]').onchange();
+    if(localStorage.getItem('vc_speakerName')===rec.spk1.speaker){const g=localStorage.getItem('vc_gender')||'';
+      setField('#spkForm0','gender',g&&g[0].toUpperCase()+g.slice(1));setField('#spkForm0','state',localStorage.getItem('vc_state'))}}
+  if(rec.spk2&&rec.spk2.speaker&&!/^spk\d$/.test(rec.spk2.speaker)&&setField('#spkForm1','userId',rec.spk2.speaker))document.querySelector('#spkForm1 [data-f=userId]').onchange();
   if(!rec.spk2&&!preUploadedSpk2.fileId){
     soloMode=true;const cb=$('#soloMode');if(cb)cb.checked=true;applySoloUI();
   }
@@ -988,6 +1056,9 @@ $('#uploadDriveBtn').onclick=async()=>{
   if(!c.language){$('#uploadMsg').textContent='Please select a language';$('#uploadMsg').className='bad';return}
   if(!c.id||!/^[\w-]{1,60}$/.test(c.id)){$('#uploadMsg').textContent='Enter a Conversation ID (letters, numbers, dashes only)';$('#uploadMsg').className='bad';return}
   if(!spk[0]||(!soloMode&&!spk[1])){$('#uploadMsg').textContent='Load both audio files first';$('#uploadMsg').className='bad';return}
+  {const miss=missingDetails();if(miss.length){$('#uploadMsg').className='bad';$('#uploadMsg').textContent='Please fill: '+miss.map(m=>m.name).join(', ');showField(miss[0]);return}
+   const a=idOfName(spk[0].file&&spk[0].file.name),b=idOfName(spk[1]&&spk[1].file&&spk[1].file.name);
+   if(!soloMode&&a&&b&&a.toLowerCase()!==b.toLowerCase()&&!confirm(`The Speaker 1 file is from "${a}" but the Speaker 2 file is from "${b}".\n\nAre these two really one conversation?`))return}
   /* leak-proof: a file that carries the other speaker's voice never enters the dataset */
   const leak=bleedReport().filter(x=>x.cls==='bad');
   if(leak.length){$('#uploadMsg').className='bad';
@@ -1018,7 +1089,7 @@ $('#uploadDriveBtn').onclick=async()=>{
       const now=await idTaken(c.id);if(!now||turn>2)break;
       const old=c.id;c.id=await freeId(old);if(preUploadedSpk2.convId===old)preUploadedSpk2.convId=c.id;
       note=`"${old}" was just taken by someone else (${now.annotatorId||'?'}). This recording is saved separately as "${c.id}".`}
-    currentConvId=c.id;
+    rememberPeople();currentConvId=c.id;
     cacheLoadedAudio(c.id);
     srv={id:c.id,sig:null,status:'Uploaded'};idNote=note?{id:c.id,text:note}:null;
     // Save conversation record
@@ -1041,14 +1112,16 @@ $('#uploadDriveBtn').onclick=async()=>{
   unlock();$('#uploadDriveBtn').disabled=false};
 
 /* ====== ANNOTATION WORKSPACE ====== */
-async function openAnnotation(convId){
-  if(busyBlock())return;
+async function openAnnotation(convId,tried){
+  if(!tried&&convId!==currentConvId&&unsaved())autoSave('leave');
+  if(busyBlock(()=>openAnnotation(convId,true)))return;
   if(upOpen&&(spk[0]||spk[1])&&meta.conv.id!==convId&&!confirm(`The files loaded in Upload New are not uploaded yet. Opening "${convId}" clears them. Continue?`))return;
   const seq=++openSeq,gone=()=>seq!==openSeq;upOpen=false;
-  try{sessionStorage.setItem('aap_lastConv',convId)}catch(e){}
-  currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
+  try{if(!backSeg)sessionStorage.removeItem('aap_seg');sessionStorage.setItem('aap_lastConv',convId)}catch(e){}
+  lastSaved='';autoStop='';if(convId!==currentConvId)savedLen=0;showSaved.at='';currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
   $('#annotateTitle').textContent='Annotate: '+convId;$('#annotateStatus').textContent='Loading...';
-  if(spk[0]&&spk[1]&&meta.conv.id===convId&&!(soloMode&&spk[1]&&!spk[1].silent)){
+  /* a submitted one may have been sent back since: ask the server again */
+  if(spk[0]&&spk[1]&&meta.conv.id===convId&&!LOCKED.includes(meta.conv.status)&&!(soloMode&&spk[1]&&!spk[1].silent)){
     /* work saved in this browser for this ID (re-upload after a loss, or moved from a wrong ID) */
     const draft=restoreLocal(convId);
     if(draft&&draft.segs&&draft.segs.length){segs=draft.segs;if(draft.ok)meta.ok=draft.ok;
@@ -1101,9 +1174,11 @@ async function openAnnotation(convId){
           spk:[1,2].map(n=>{const d=(s.speakers||[]).find(x=>+x.speaker===n)||{};
             return{emo:d.emotion||'',text:d.text||'',norm:d.normalised||''}})
         }));
+        savedLen=textLen(segs);
         /* the cuts were made with this alignment */
         if($('#offset'))$('#offset').value=+ann.annotation.speaker2StartOffsetSec||0;
         if(ann.annotation.confirmations)meta.ok=ann.annotation.confirmations;
+        for(const f of ['topic','dialect'])if(!meta.conv[f]&&(ann.annotation.conversation||{})[f])meta.conv[f]=ann.annotation.conversation[f];
       }
     }
     $('#annotateStatus').innerHTML='<div class="guide-banner"><b>Load your audio file'+(soloMode?'':'s')+' to begin</b><p style="margin:4px 0">The audio is not saved in this browser yet. <b>1.</b> Download '+(soloMode?'the file':'both files')+' below. <b>2.</b> Choose '+(soloMode?'it':'them')+' here. You only do this once on this computer.'+(soloMode?' This conversation was recorded with a single speaker.':'')+'</p></div><div class="form-grid" style="margin-top:8px"><div><label>Speaker 1 WAV</label><input type="file" id="af0" accept=".wav"></div>'+(soloMode?'':'<div><label>Speaker 2 WAV</label><input type="file" id="af1" accept=".wav"></div>')+'</div>';
@@ -1160,7 +1235,7 @@ async function loadAudioForAnnotate(k,file){
       setupAnnotateWorkspace()}}catch(e){alert(e.message)}}
 
 function setupAnnotateWorkspace(){
-  cur=0;buildConfirms();buildTagButtons();renderAnnotate();
+  cur=Math.min(backSeg,Math.max(0,segs.length-1));backSeg=0;if(cur)au.currentTime=segs[cur].start;lastSaved=srv.sig&&sigOf(buildRecord().segments)===srv.sig?workKey():lastSaved;renderFix();buildConfirms();buildTagButtons();renderAnnotate();
   $('#timeDisplay').textContent=`${T(au.currentTime)} / ${T(total)}`;
   const status=meta.conv.status||'';
   if(status==='Approved'||status==='Submitted'){
@@ -1354,7 +1429,7 @@ function removeCut(i){if(i<1)return;
   if(end(i)-segs[i-1].start>=rules.maxSeg&&!confirm(`Removing this cut makes a ${(end(i)-segs[i-1].start).toFixed(0)} second segment. The limit is ${rules.maxSeg} seconds. Remove it anyway?`))return;
   if(segs[i].split)segs[i-1].split=true;const a=segs[i-1],b=segs[i];for(const k of [0,1]){for(const f of ['text','norm'])a.spk[k][f]=[a.spk[k][f],b.spk[k][f]].filter(Boolean).join(' ');a.spk[k].emo||=b.spk[k].emo}
   segs.splice(i,1);cur=Math.min(cur,segs.length-1);saveLocal();renderAnnotate()}
-$('#autoCutBtn').onclick=()=>{if(spk[0]&&spk[1]&&confirm('Auto Cut will rebuild all segments and clear text. Continue?')){autoCut();renderAnnotate()}};
+$('#autoCutBtn').onclick=()=>{if(spk[0]&&spk[1]&&confirm(filledSegs(segs)?`Auto Cut starts over: the text in ${filledSegs(segs)} segments will be removed from the boxes. (You can undo it.) Continue?`:'Auto Cut will rebuild all segments. Continue?')){if(filledSegs(segs)){try{localStorage.setItem('aap_old:'+draftKey(currentConvId)+':'+Date.now(),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now()}))}catch(e){}longUndo={id:currentConvId,segs}}autoCut();renderAnnotate()}};
 $('#cutHereBtn').onclick=()=>{
   // Smart cut: snap to nearest quiet point within ±0.5s of playhead
   const snapped=snapToQuiet(au.currentTime,0.5);
@@ -1365,7 +1440,7 @@ function playSeg(){if(!audioReady()||!segs.length)return;if(!au.paused){au.pause
   if(au.currentTime<s||au.currentTime>=e-.05)au.currentTime=s;stopAt=e;au.play()}
 $('#segPlayBtn').onclick=playSeg;
 $('#prevSeg').onclick=()=>goSeg(cur-1);$('#nextSeg').onclick=()=>goSeg(cur+1);
-function goSeg(i){if(i<0||i>=segs.length)return;cur=i;au.pause();au.currentTime=segs[i].start;renderAnnotate()}
+function goSeg(i){if(i<0||i>=segs.length)return;cur=i;try{sessionStorage.setItem('aap_seg',i)}catch(e){}au.pause();au.currentTime=segs[i].start;renderAnnotate()}
 
 /* ====== ANNOTATION EDITORS ====== */
 function renderAnnotate(){renderLongBar();drawWave();renderCutList();renderSegBar();renderEditors();renderChecks()}
@@ -1511,7 +1586,7 @@ function cacheLoadedAudio(convId){[0,1].forEach(k=>{const w=spk[k];if(w&&w.file&
 function draftKey(convId){return 'aap:'+((currentUser&&currentUser.userId)||'')+':'+convId}
 function saveLocal(){if(!currentConvId||!segs.length)return;
   const key=draftKey(currentConvId),val=JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now(),
-    ...(srv.id===currentConvId?{base:srv.sig}:{})});
+    ...(srv.id===currentConvId?{base:srv.sig,...(srv.sent?{sent:srv.sent}:{})}:{})});
   for(;;){try{localStorage.setItem(key,val);return}catch(e){
     /* full: drop the oldest set-aside copies first, never current work */
     const old=Object.keys(localStorage).filter(k=>k.startsWith('aap_old:')).sort((a,b)=>(+a.split(':').pop())-(+b.split(':').pop()))[0];
@@ -1540,33 +1615,65 @@ function pickDraft(convId,serverSegs){
   if(!theirs)return d;
   if(!mine||d.saved)return null;                 // nothing here, or already on the server
   if(segWork(d.segs)===segWork(serverSegs))return d;
-  if('base' in d&&d.base===srv.sig)return d;     // my own newer typing on top of what is saved there
+  if('base' in d&&(d.base===srv.sig||(d.sent&&d.sent===srv.sig)))return d;     // my own newer typing on top of what is saved there
+  const ask=convId+'|'+srv.sig;if(pickDraft.ok===ask){if('base' in d)srv.sig=d.base;return d}   // already answered
   const when=d.ts?new Date(d.ts).toLocaleString('en-IN',{day:'numeric',month:'short',hour:'numeric',minute:'2-digit'}):'unknown time';
   if(confirm(`${convId}: two different versions found.\n\nThis computer: ${mine} of ${d.segs.length} segments filled, last edited ${when}\nServer (last Save): ${theirs} of ${serverSegs.length} segments filled\n\nOK = continue with this computer's work${'base' in d?' (it will be saved as a separate copy)':''}\nCancel = use the server version`)){
-    if('base' in d)srv.sig=d.base;return d}
+    pickDraft.ok=ask;if('base' in d)srv.sig=d.base;return d}
   try{localStorage.setItem('aap_old:'+draftKey(convId)+':'+Date.now(),localStorage.getItem(draftKey(convId)));localStorage.removeItem(draftKey(convId))}catch(e){}
   return null}
 
 function ensureOpenForSave(){
-  if(currentConvId&&spk[0]&&segs.length)return true;
+  if(currentConvId&&spk[0]&&spk[1]&&total&&segs.length)return true;
+  if(currentConvId&&segs.length&&$('#af0')){audioReady();return false}   // one file still to choose
   let last=null;try{last=sessionStorage.getItem('aap_lastConv')}catch(e){}
   $('#annotateStatus').className='bad';
   if(last){$('#annotateStatus').textContent='Reopening '+last+' — your typed work is kept in this browser. Click Save again once it has loaded.';openAnnotation(last)}
   else $('#annotateStatus').textContent='No conversation is open — open it from My Work.';
   return false}
-async function saveWork(status){
+/* ====== SAVES BY ITSELF ======
+   Every few minutes, when the tab is hidden and when the Annotate page is
+   left, work that changed goes to the server. If someone else changed the
+   conversation it stops and leaves the decision to the person. */
+let autoRun=null,autoStop='',lastSaved='',lastAuto=Date.now(),lastKey=0;
+const AUTO_MS=(window.__AUTO_MS||180000)*(.85+Math.random()*.5);   // spread out, so all centres do not save together
+const workKey=()=>JSON.stringify([segs.map(s=>[s.start,s.split,s.spk]),meta.ok,meta.spk,meta.conv.topic]);
+const canSave=()=>!!(currentUser&&currentConvId&&meta.conv.id===currentConvId&&!upOpen&&spk[0]&&spk[1]&&total&&segs.length&&!LOCKED.includes(meta.conv.status)&&filledSegs(segs));
+const unsaved=()=>canSave()&&workKey()!==lastSaved;
+const textLen=a=>(a||[]).reduce((n,s)=>n+(s.spk||[]).reduce((m,d)=>m+((d&&d.text)||'').trim().length,0),0);
+let savedLen=0;   // how much text the server holds
+function autoSave(why){
+  if(autoRun||busyJob||autoStop===currentConvId||!unsaved())return autoRun;
+  /* a big part of the text is gone (Auto Cut, a slip): never replace the good copy without being asked */
+  if(savedLen>150&&textLen(segs)<savedLen*.6){showSaved('A lot of text was removed, so this is not saved by itself. Press Save Draft if it is right.');return null}
+  lastAuto=Date.now();
+  autoRun=saveWork('In Progress',true).then(()=>{showSaved()},e=>{
+    if(e.conflict){autoStop=currentConvId;showSaved('Not saved by itself: someone else changed this conversation. Press Save Draft to keep yours separately.')}
+    else showSaved('Could not reach the server. Your typing is kept on this computer; trying again soon.')}).finally(()=>{autoRun=null});
+  showSaved();return autoRun}
+function showSaved(warn){const b=$('#saveState');if(!b)return;
+  if(warn!==undefined)showSaved.warn=warn;else if(!unsaved()||autoRun||(/^A lot/.test(showSaved.warn||'')&&textLen(segs)>=savedLen*.6))showSaved.warn='';
+  const t=showSaved.warn||(autoRun?'Saving...':!canSave()?'':unsaved()?'Changes will be saved by themselves':showSaved.at?'✓ Saved '+showSaved.at:'✓ Saved');
+  if(b.textContent!==t)b.textContent=t;b.className=showSaved.warn?'warn':''}
+document.addEventListener('input',()=>{lastKey=Date.now()},true);
+document.addEventListener('visibilitychange',()=>{if(document.hidden)autoSave('hidden')});
+setInterval(()=>{showSaved();
+  if(Date.now()-lastAuto>AUTO_MS&&Date.now()-lastKey>2500)autoSave('timer')},1500);
+
+async function saveWork(status,auto){
   if(busyJob)throw new Error(busyJob+' Please wait.');
   busyJob=`"${currentConvId}" is being saved.`;
-  try{return await saveWork2(status)}finally{busyJob=''}}
-async function saveWork2(status){
+  try{return await saveWork2(status,auto)}finally{busyJob=''}}
+async function saveWork2(status,auto){
   saveLocal();
-  const before=JSON.stringify(segs),r=buildRecord();   // exactly what is on the page now
+  const before=JSON.stringify(segs),r=buildRecord(),wk=workKey();   // exactly what is on the page now
   let id=currentConvId,ids=null,note='';
-  const ask=a=>api({action:a,userId:currentUser.userId,convId:id}).catch(e=>{if(/not found/i.test(e.message))return null;throw e});
+  const ask=a=>api({action:a,userId:currentUser.userId,convId:id},auto?1:4).catch(e=>{if(/not found/i.test(e.message))return null;throw e});
   const [gc,ga]=await Promise.all([ask('getConversation'),ask('getAnnotation')]);
   const base=srv.id===id?srv:{sig:null,status:''},theirs=ga&&ga.annotation?sigOf(ga.annotation.segments):null;
-  const gone=!gc,changed=theirs!==null&&theirs!==base.sig&&theirs!==sigOf(r.segments),
+  const gone=!gc,changed=theirs!==null&&theirs!==base.sig&&theirs!==base.sent&&theirs!==sigOf(r.segments),
     locked=gc&&LOCKED.includes(gc.conversation.status)&&!LOCKED.includes(base.status);
+  if(auto&&(gone||changed||locked)){const e=new Error('conflict');e.conflict=true;throw e}
   if(gone||changed||locked){
     /* deleted meanwhile: same ID again with its audio. Otherwise: a separate copy */
     const nid=gone?id:await freeId(id);
@@ -1579,14 +1686,18 @@ async function saveWork2(status){
       try{sessionStorage.setItem('aap_lastConv',nid)}catch(e){}
       $('#annotateTitle').textContent='Annotate: '+nid;cacheLoadedAudio(nid)}
     id=nid;srv={id,sig:null,status:''};r.conversation.id=id;if(r.conversation.convId)r.conversation.convId=id;saveLocal()}
+  /* if the answer gets lost on the way, this is how we know the server copy is our own */
+  if(!ids){if(theirs)srv.sig=theirs;srv.sent=sigOf(r.segments);saveLocal()}
   await api({action:'saveConversation',userId:currentUser.userId,
-    record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:buildCsv(r),status,...(ids?{spk1FileId:ids.spk1,spk2FileId:ids.spk2||''}:{})});
-  const sig=sigOf(r.segments);srv={id,sig,status};meta.conv.status=status;
-  if(!markSaved(id,before,sig))note+=' You typed more while it was saving: press Save Draft once more.';
+    record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:buildCsv(r),status,...(ids?{spk1FileId:ids.spk1,spk2FileId:ids.spk2||''}:{})},auto?1:4);
+  const sig=sigOf(r.segments);srv={id,sig,status};meta.conv.status=status;lastSaved=wk;savedLen=textLen(JSON.parse(before));autoStop='';lastAuto=Date.now();
+  showSaved.at=new Date().toLocaleTimeString('en-IN',{hour:'numeric',minute:'2-digit'});
+  if(!markSaved(id,before,sig)&&!auto)note+=' You typed more while it was saving: press Save Draft once more.';
   patchList(id,{status,segCount:r.segments.length,duration:r.durationSec});
   return note}
 
 $('#saveAnnotation').onclick=async()=>{
+  if(autoRun)await autoRun;
   if(!ensureOpenForSave())return;
   $('#saveAnnotation').disabled=true;$('#annotateStatus').textContent='Saving...';$('#annotateStatus').className='';
   try{const note=await saveWork('In Progress');
@@ -1595,6 +1706,7 @@ $('#saveAnnotation').onclick=async()=>{
   $('#saveAnnotation').disabled=false};
 
 $('#submitAnnotation').onclick=async()=>{
+  if(autoRun)await autoRun;
   if(!ensureOpenForSave())return;
   if(problems().length){alert('Fix all issues first');return}
   if(!confirm('Submit for review? You will not be able to edit until the reviewer sends it back.'))return;

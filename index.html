@@ -197,6 +197,10 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
 .page-head h2{min-width:0;overflow-wrap:anywhere}
 .head-btns{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .ann-head{position:sticky;top:49px;z-index:30;background:var(--bg);padding:10px 0;margin-top:-10px}
+#saveState{font-size:12px;color:var(--t2)}#saveState.warn{color:#b45309;flex-basis:100%}
+#nextIdBtn{background:none;border:0;color:var(--p);font:12px inherit;text-decoration:underline;cursor:pointer;padding:4px 0}
+.need{outline:3px solid #f59e0b;outline-offset:1px}
+#bell{position:relative}#bellN:empty{display:none}
 #leftInfo{background:none;border:0;color:var(--r);font:13px inherit;text-decoration:underline;cursor:pointer;padding:4px}
 #confirms{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 20px}
 #confirms label{cursor:pointer;line-height:1.4}
@@ -293,6 +297,7 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
     <span class="lang-tag" id="topLang"></span>
   </div>
   <div class="user-info">
+    <button id="bell" type="button" aria-label="Notifications">🔔<b id="bellN"></b></button>
     <span id="userName"></span>
     <span class="role-badge" id="userRole"></span>
     <button id="logoutBtn">Logout</button>
@@ -375,7 +380,6 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
   <div class="card">
     <h2>Step 1: Load Audio Files</h2>
     <div class="help">
-      Record using RODE Reporter app (48kHz, 24-bit WAV).<br>
       Each speaker should be recorded separately — one WAV file per speaker.<br>
       Duration: 3 to 5 minutes per conversation.
     </div>
@@ -386,7 +390,7 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
       <span>Sirf ek speaker ka audio hai (single-speaker annotation)</span>
     </label>
     <div class="form-grid">
-      <div><label>Speaker 1 WAV file</label><input type="file" id="f0" accept=".wav,audio/wav"></div>
+      <div><label>Speaker 1 WAV file (or choose both together)</label><input type="file" id="f0" accept=".wav,audio/wav" multiple></div>
       <div id="spk2Field"><label>Speaker 2 WAV file</label><input type="file" id="f1" accept=".wav,audio/wav"></div>
     </div>
     <div id="report" style="margin-top:10px"></div>
@@ -432,6 +436,7 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
   <div class="page-head ann-head">
     <h2 id="annotateTitle">Annotate</h2>
     <div class="head-btns">
+      <span id="saveState" role="status"></span>
       <button type="button" id="leftInfo" style="display:none"></button>
       <button class="btn" id="saveAnnotation">Save Draft</button>
       <button class="btn" id="previewDataBtn" style="background:#6366f1;color:#fff">Preview Client Data</button>
@@ -439,6 +444,7 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
     </div>
   </div>
   <div id="annotateStatus" style="margin-bottom:8px;font-size:13px"></div>
+  <div class="card" id="fixDetails" style="display:none;border-color:#f59e0b"></div>
 
   <!-- Data Preview Modal -->
   <div id="previewModal" style="display:none;position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.5);z-index:9999;overflow:auto;padding:20px">
@@ -681,5 +687,6 @@ input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margi
 
 <audio id="au"></audio>
 <script src="config.js"></script>
-<script src="app.js?v=20261229"></script>
+<script src="app.js?v=20261230"></script>
+<script src="guide.js?v=20261230"></script>
 </body></html>
