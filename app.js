@@ -446,18 +446,146 @@ async function readWav(file){
   if(buf.byteLength<44||id(0)!=='RIFF'||id(8)!=='WAVE')throw Error('Not a valid WAV file');
   let o=12,fmt,off,len;
   while(o+8<=buf.byteLength){const k=id(o),n=v.getUint32(o+4,true);
-    if(k==='fmt '){let tag=v.getUint16(o+8,true);if(tag===0xFFFE)tag=v.getUint16(o+32,true);
-      fmt={tag,channels:v.getUint16(o+10,true),rate:v.getUint32(o+12,true),bits:v.getUint16(o+22,true)}}
+    if(k==='fmt '){let tag=v.getUint16(o+8,true),real=0;if(tag===0xFFFE&&n>=26){real=v.getUint16(o+26,true);tag=v.getUint16(o+32,true)}
+      fmt={tag,channels:v.getUint16(o+10,true),rate:v.getUint32(o+12,true),bits:v.getUint16(o+22,true),real};
+      /* the size of one sample decides, if a program wrote a wrong bit number in the header */
+      const box=v.getUint16(o+20,true)*8/(fmt.channels||1);
+      if(tag===1&&[16,24,32].includes(box)&&box!==fmt.bits&&v.getUint32(o+16,true)===fmt.rate*fmt.channels*box/8){fmt.wrong=true;fmt.real=fmt.bits;fmt.bits=box}}
     if(k==='data'){off=o+8;len=Math.min(n,buf.byteLength-o-8)}o+=8+n+(n&1)}
   if(!fmt||off===undefined)throw Error('WAV file is corrupted');
-  return{file,...fmt,bytes:new Uint8Array(buf,off,len),n:Math.floor(len/(fmt.channels*fmt.bits/8))}}
-function formatErrors(w){const e=[];
-  if(w.tag!==1)e.push('Must be uncompressed PCM WAV');
-  if(w.rate!==rules.rate)e.push(`Sample rate is ${w.rate} Hz, need ${rules.rate} Hz`);
-  if(w.bits!==rules.bits)e.push(`${w.bits}-bit detected, need ${rules.bits}-bit`);
-  if(w.channels!==rules.channels)e.push(`${w.channels} channel(s), need ${rules.channels}`);
-  const d=w.n/w.rate;if(d<rules.minDur||d>rules.maxDur)e.push(`Length ${T(d)}, must be ${T(rules.minDur)} to ${T(rules.maxDur)}`);
+  const w={file,...fmt,bytes:new Uint8Array(buf,off,len),n:Math.floor(len/(fmt.channels*fmt.bits/8))};
+  /* 24-bit sound stored in 32-bit boxes (some editors do this): repack it, every sample stays the same */
+  if(w.tag===1&&w.bits===32&&w.real===24&&rules.bits===24){const m=w.n*w.channels,out=new Uint8Array(m*3),b=w.bytes;
+    for(let i=0,a=0,c=0;i<m;i++,a+=4){out[c++]=b[a+1];out[c++]=b[a+2];out[c++]=b[a+3]}
+    w.bits=24;w.bytes=out;w.file=new File([wavHeader(out.length,w.rate,24,w.channels),out],file.name,{type:'audio/wav'})}
+  else if(w.wrong&&w.bits===24)w.file=new File([wavHeader(w.bytes.length,w.rate,24,w.channels),w.bytes],file.name,{type:'audio/wav'});
+  return w}
+/* "Assamese_Speaker1.wav" while logged in for Hindi: the work would be filed under the wrong language */
+const langOfName=n=>Object.keys(LANGS).find(l=>new RegExp('(^|[^a-z])'+l.split(' ')[0]+'([^a-z]|$)','i').test(n||''))||'';
+const wrongLang=()=>{const c=meta.conv.language;for(const k of [0,1]){const l=spk[k]&&spk[k].file&&langOfName(spk[k].file.name);if(l&&c&&l!==c)return l}return ''};
+const mb=x=>(x/1048576).toFixed(1)+' MB';
+/* ====== SAY EXACTLY WHAT IS WRONG ======
+   One card for each major problem: what is wrong, and what to do now. "stop" =
+   cannot be uploaded, "warn" = can, but read it. Small things (a little noise, a
+   soft filter, a faint trace) are not shown: those files simply pass. */
+const ISSUES={"l_problem": "Problem",
+ "l_fix": "What to do",
+ "l_stop": "Cannot be uploaded",
+ "l_warn": "Warning",
+ "l_copy": "Copy this report",
+ "l_copied": "Copied. Paste it in WhatsApp or email.",
+ "l_good": "Both files are fine. You can upload.",
+ "l_found": "{n} problem(s) found in these files. Read them below.",
+ "notwav_p": "This is not a WAV file.",
+ "notwav_f": "Choose the .wav file that came out of the recorder.",
+ "broken_p": "This file is damaged or not complete.",
+ "broken_f": "Download or copy it again, then choose it again.",
+ "bits_p": "This file is {bits}-bit. We need 24-bit. It is {size}, but a 24-bit file of this length is {need}.",
+ "bits_f": "Upload the original 24-bit file. If the recorder was set to {bits}-bit, set it to 24-bit and record again. Converting does not help.",
+ "float_p": "This file is saved as 32-bit float. We need 24-bit.",
+ "float_f": "Open it in Audacity and export it as WAV, Signed 24-bit PCM.",
+ "rate_p": "The sample rate is {rate} Hz. We need {need} Hz.",
+ "rate_f": "Upload the original file recorded at 48 kHz. If there is none, record again at 48 kHz. Do not convert.",
+ "ch_p": "This file has {n} channels. Both speakers may be in one file.",
+ "ch_f": "Upload one mono file for each speaker.",
+ "short_p": "The recording is {len}. It must be at least {min}.",
+ "short_f": "Record a longer conversation. Do not add silence to make it longer.",
+ "long_p": "The recording is {len}. The maximum is {max}.",
+ "long_f": "Ask your admin before you cut it.",
+ "fake24_p": "This is a 16-bit recording saved as 24-bit. The label says 24, but the fine detail of the sound is missing and cannot come back.",
+ "fake24_f": "Upload the original 24-bit file from the recorder. If there is none, record again in 24-bit.",
+ "fake48_p": "This is not a real 48 kHz recording. There is no sound at all above {k} kHz, so it was recorded at a lower quality and then converted.",
+ "fake48_f": "Upload the first, unedited file from the recorder. If it is the same, record again at 48 kHz. Do not record from a phone call, WhatsApp or a Bluetooth mic.",
+ "wall_p": "There is almost no sound above {k} kHz. This happens with MP3, WhatsApp or a Bluetooth mic.",
+ "wall_f": "Upload the original file if you have it. For the next recording use a wired mic.",
+ "bleed_p": "Speaker {b}'s voice is in the Speaker {a} file.",
+ "bleed_f": "Record again. Sit in separate rooms and both wear wired earphones.",
+ "late_p": "Speaker {b}'s voice seems to come into the Speaker {a} file from about {t}.",
+ "late_f": "Listen to that part. If you hear Speaker {b}, record again.",
+ "empty_p": "Nobody talks from {t1} to {t2} ({s} seconds). The real conversation is only {len} long.",
+ "empty_f": "Ask your admin for approval before you upload or annotate this file.",
+ "lang_p": "The file name says {x}, but you are working in {y}.",
+ "lang_f": "Press Logout, choose {x}, log in again, then upload.",
+ "notpcm_p": "The sound in this file is compressed. We need a plain WAV (PCM).",
+ "notpcm_f": "Open it in Audacity and export it as WAV, Signed 24-bit PCM."};
+const issueText=(key,p)=>(ISSUES[key]||key).replace(/\{(\w+)\}/g,(m,x)=>p&&p[x]!==undefined?p[x]:'');
+function issueCard(sev,key,p,file){const d=el('div',{className:'issue '+(sev==='stop'?'bad':'warn')});d.issue={sev,key,p:p||{},file:file||''};
+  d.append(el('b',{textContent:(sev==='stop'?'⛔ '+issueText('l_stop'):'⚠ '+issueText('l_warn'))}),
+    el('div',{},el('span',{className:'il',textContent:issueText('l_problem')+': '}),issueText(key+'_p',p)),
+    el('div',{},el('span',{className:'il',textContent:issueText('l_fix')+': '}),issueText(key+'_f',p)));return d}
+/* one line on top of the report, with a button that copies everything for the vendor or admin */
+function paintSummary(){const box=$('#report');if(!box)return;const old=$('#qcSum');if(old)old.remove();
+  const L=[...box.querySelectorAll('.issue')],both=spk[0]&&spk[1];if(!L.length&&!both)return;
+  const d=el('div',{id:'qcSum',className:L.length?(L.some(x=>x.issue.sev==='stop')?'bad':'warn'):'ok'},el('b',{textContent:L.length?issueText('l_found',{n:L.length}):'✓ '+issueText('l_good')}));
+  if(L.length){const b=el('button',{type:'button',className:'btn',id:'copyIssues',textContent:'📋 '+issueText('l_copy')});b.onclick=()=>copyIssues(L);d.append(b)}
+  box.prepend(d)}
+function copyIssues(L){
+  const by={};L.forEach(x=>{(by[x.issue.file]=by[x.issue.file]||[]).push(x.issue)});let out='';
+  for(const f in by){if(f)out+=(out?'\n':'')+'📁 '+f+'\n';else out+=out?'\n':'';
+    by[f].forEach((i,n)=>{out+=`${n+1}. ${i.sev==='stop'?'⛔':'⚠'} ${issueText(i.key+'_p',i.p)}\n   ➜ ${issueText(i.key+'_f',i.p)}\n`})}
+  const done=()=>toast(issueText('l_copied'),'ok'),hand=()=>{const t=el('textarea',{value:out});document.body.append(t);t.select();try{document.execCommand('copy');done()}finally{t.remove()}};
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(out).then(done,hand);else hand()}
+
+/* ====== IS IT REALLY 24-BIT? ======
+   Saving a 16-bit recording as 24-bit changes the label, not the sound. A true
+   24-bit file uses every fine level; a converted one can only stand on every
+   256th (or, if the volume was changed too, on another regular step), so most
+   levels stay empty no matter how many samples there are. We count them among the
+   quiet samples. Empty levels are proof; full levels are not proof of the
+   opposite (a file that was also filtered or resampled looks full).
+   Returns null when it cannot be judged. */
+function realDepth(w){
+  if(w.bits!==24||w.tag!==1||w.channels!==1)return null;
+  const b=w.bytes,n=w.n,R=4096,hist=new Uint32Array(2*R+1);let m256=0,nz=0;
+  for(let i=0,p=0;i<n;i++,p+=3){const v=(b[p]|b[p+1]<<8|b[p+2]<<16)<<8>>8;
+    if(v>=-R&&v<=R)hist[v+R]++;if(v){nz++;if(!(v&255))m256++}
+    }
+  /* the widest range around zero that has plenty of samples for every level */
+  const cum=r=>{let c=0;for(let v=-r;v<=r;v++)if(v)c+=hist[v+R];return c};
+  let r=R;while(r>=512&&cum(r)<12*2*r)r/=2;
+  if(r<512)return nz>rules.rate&&m256/nz>.99?{ok:false,fill:1/256,step:256,ours:false}:null;   // too few quiet samples, but every one is a 16-bit value
+  let used=0,groups=0,last=-9;const seen=[];
+  for(let v=-r;v<=r;v++)if(hist[v+R]){used++;if(v-last>1){groups++;seen.push(v)}last=v}
+  const fill=used/(2*r+1);
+  if(fill>.6)return{ok:true,fill};
+  const step=groups>1?(seen[groups-1]-seen[0])/(groups-1):2*r;
+  return{ok:false,fill,step,
+    ours:ourPage(hist,R,r)}}
+/* Our recording page rounds in its own way: every level below zero is written one
+   smaller than its twin above zero (+256 / -255). Then nobody converted this file:
+   the browser itself handed over 16-bit sound. */
+function ourPage(hist,R,r){const up=[],dn=[];
+  for(let v=2;v<=r&&up.length<12;v++)if(hist[R+v])up.push(v);
+  for(let v=2;v<=r&&dn.length<12;v++)if(hist[R-v])dn.push(v);
+  const n=Math.min(up.length,dn.length);if(n<3)return false;
+  let ok=0;for(let i=0;i<n;i++)if(up[i]-dn[i]===1)ok++;return ok/n>.9}
+/* MP3, WhatsApp and Bluetooth cut the sound off like a wall at some pitch, and
+   that stays visible after converting back to WAV. Returns that pitch in Hz, or 0.
+   A microphone rolls off gently, so only a steep edge with nothing above counts. */
+const HANN=new Float64Array(4096).map((_,i)=>.5-.5*Math.cos(2*Math.PI*i/4095));
+async function spectrum(x,rate){
+  const N=4096,bands=N/32,acc=new Float64Array(bands),step=Math.max(N,Math.floor(x.length/40)),re=new Float64Array(N),im=new Float64Array(N);let c=0;
+  for(let s=0;s+N<=x.length;s+=step){let e=0;
+    for(let i=0;i<N;i++){const v=x[s+i];e+=v*v;re[i]=v*HANN[i];im[i]=0}
+    if(e<1e-9)continue;fft(re,im);for(let k=1;k<N/2;k++)acc[k>>4]+=re[k]*re[k]+im[k]*im[k];
+    if(++c%10===0)await breathe()}
+  const hz=rate/N*16;let all=0,hi=0;acc.forEach((v,i)=>{all+=v;if(i*hz>10000)hi+=v});
+  return{wall:soundWall(acc,hz),high:10*Math.log10((hi+1e-20)/(all+1e-20))}}
+function soundWall(acc,hz){
+  const db=[...acc].map(v=>10*Math.log10(v+1e-20)),avg=(a,b)=>{let t=0;for(let i=a;i<b;i++)t+=db[i];return t/(b-a)};
+  let best=0,at=0;
+  for(let i=Math.ceil(3300/hz);i<20300/hz;i++){const drop=avg(i-3,i)-avg(i+2,i+7);if(drop>best){best=drop;at=i}}
+  if(best<18)return 0;
+  const top=avg(at-3,at);for(let i=at+7;i<21500/hz;i++)if(db[i]>top-14)return 0;   // sound comes back above: not a wall
+  return Math.round(at*hz/100)*100}
+function formatIssues(w){const e=[],len=w.n/w.rate,add=(key,p)=>e.push({key,p});
+  if(w.tag!==1)add(w.tag===3?'float':'notpcm');
+  else if(w.bits!==rules.bits)add('bits',{bits:w.bits,size:mb(w.bytes.length),need:mb(w.n*w.channels*rules.bits/8)});
+  if(w.rate!==rules.rate)add('rate',{rate:w.rate,need:rules.rate});
+  if(w.channels!==rules.channels)add('ch',{n:w.channels});
+  if(len<rules.minDur)add('short',{len:T(len),min:T(rules.minDur)});else if(len>rules.maxDur)add('long',{len:T(len),max:T(rules.maxDur)});
   return e}
+const formatErrors=w=>formatIssues(w).map(i=>issueText(i.key+'_p',i.p)+' '+issueText(i.key+'_f',i.p));
 function toFloat(w){const b=w.bytes,B=w.bits/8,step=B*w.channels,x=new Float32Array(w.n);
   for(let i=0,p=0;i<w.n;i++,p+=step){let s=0;
     if(B===2)s=((b[p]|b[p+1]<<8)<<16>>16)/32768;else if(B===3)s=((b[p]|b[p+1]<<8|b[p+2]<<16)<<8>>8)/8388608;
@@ -558,11 +686,6 @@ function snapToQuiet(t,radius){
   // Fallback: just find quietest point in range
   const qp=quietestPoint(a,b);
   return snapToZeroCrossing(qp)}
-function highBand(x,rate){const N=4096;let all=0,hi=0;const step=Math.max(N,Math.floor(x.length/60));
-  for(let s=0;s+N<=x.length;s+=step){const re=new Float64Array(N),im=new Float64Array(N);
-    for(let i=0;i<N;i++)re[i]=x[s+i]*(.5-.5*Math.cos(2*Math.PI*i/(N-1)));fft(re,im);
-    for(let k=1;k<N/2;k++){const p=re[k]**2+im[k]**2;all+=p;if(k*rate/N>10000)hi+=p}}
-  return 10*Math.log10((hi+1e-20)/(all+1e-20))}
 function findOffset(){
   // === SMART OFFSET DETECTION ===
   // Uses energy envelope cross-correlation (like Premiere Pro) instead of raw waveform.
@@ -745,16 +868,21 @@ async function loadAudio(k,file){
   const box=$('#report');const id='rep'+k;const old=document.getElementById(id);if(old)old.remove();
   const r=el('div',{id});r.append(el('b',{textContent:`Speaker ${k+1}: ${file.name}`}));box.append(r);
   const line=(t,c)=>r.append(el('div',{className:c,style:'font-size:13px;margin:2px 0',textContent:t}));
-  if(!/\.wav$/i.test(file.name)){line('✗ Only .wav files are accepted. This file is: '+file.name.split('.').pop(),'bad');return}
+  const card=(sev,key,p)=>r.append(issueCard(sev,key,p,file.name)),done=()=>paintSummary();
+  if(!/\.wav$/i.test(file.name)){card('stop','notwav');done();return}
   const seq=openSeq,turn=pageTurn['f'+k]=(pageTurn['f'+k]||0)+1,stale=()=>seq!==openSeq||turn!==pageTurn['f'+k];
-  try{const w=await readWav(file),err=formatErrors(w);if(stale())return;
-    if(err.length){err.forEach(e=>line('✗ '+e,'bad'));line('File rejected. Record again in correct format.','bad');return}
+  try{const w=await readWav(file),err=formatIssues(w);if(stale())return;
+    if(err.length){err.forEach(i=>card('stop',i.key,i.p));done();return}
     await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();if(stale())return;spk[k]=w;
     line(`✓ ${w.rate} Hz / ${w.bits}-bit / ${T(w.n/w.rate)}`,'ok');
-    if(w.lv.clip>50)line('⚠ Audio is clipping — check microphone level','warn');
-    if(w.lv.floor>-35||w.lv.loud-w.lv.floor<15)line('⚠ High background noise detected','warn');
-    if(w.rate>=44100&&highBand(w.x,w.rate)<-70)line('⚠ Looks upsampled — record natively at 48kHz','warn');
-  }catch(e){if(stale())return;line('✗ '+e.message,'bad')}
+    const d=w.depth=realDepth(w);
+    if(d&&!d.ok&&!d.ours)card('stop','fake24');
+    {const l=langOfName(file.name),c=meta.conv.language;if(l&&c&&l!==c&&![...box.querySelectorAll('.issue')].some(i=>i.issue.key==='lang'))card('warn','lang',{x:l,y:c})}
+    await breathe();{const{wall,high:hb}=await spectrum(w.x,w.rate);if(stale())return;
+      if(wall&&hb<-95)card('warn','fake48',{k:(wall/1000).toFixed(1)});
+      else if(hb<-70||(wall&&wall<8600))card('warn','wall',{k:wall?(wall/1000).toFixed(1):10})}
+    done();
+  }catch(e){if(stale())return;console.warn('[app] audio',e);card('stop','broken');done();return}
   if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
   if(spk[0]&&spk[1])onBothLoaded()}
 /* Both files can be chosen together, and "_spk1/_spk2" in the name decides the box */
@@ -906,7 +1034,7 @@ function resetAudio(){segs=[];total=0;au.pause();au.removeAttribute('src');Objec
    quiet floor rises whenever the other person talks. Same method and
    threshold as the recording tool's QC, but here we have both files, so
    we also search the playback delay (network + speaker, 0-600 ms). */
-const BLEED_DB=8, BLEED_FAINT=-30, BLEED_FR=0.04;   // other voice within 30 dB of own = re-record; 30-40 dB below = listen
+const BLEED_DB=8, BLEED_FAINT=-30, BLEED_NONE=-45, BLEED_FR=0.04;   // other voice within 30 dB of own = re-record; 30-40 dB below = listen
 function bleedEnv(x,rate){const h=Math.round(rate*BLEED_FR),n=Math.floor(x.length/h),o=new Float32Array(n);
   for(let i=0;i<n;i++){let e=0;for(let k=i*h;k<(i+1)*h;k++)e+=x[k]*x[k];o[i]=Math.sqrt(e/h)}return o}
 function pctOf(arr,p){if(!arr.length)return 0;const a=Float64Array.from(arr).sort();return a[Math.min(a.length-1,Math.max(0,Math.floor(a.length*p)))]}
@@ -925,21 +1053,66 @@ function measureBleed(k){
   const d=Math.round((pad[k]-pad[o])/h);let best=null;
   for(let lag=0;lag<=Math.round(0.6/BLEED_FR);lag++){const r=bleedAt(loc,rem,d-lag);if(r&&(!best||r.db>best.db))best={...r,lagMs:lag*BLEED_FR*1000}}
   return best}
-function bleedReport(){
+/* The measure above needs most of the file to leak. This one looks at 30 s
+   stretches; two neighbours must agree at the same delay. */
+function bleedStretch(k){
+  const o=1-k;if(!spk[k]||!spk[o]||spk[o].silent||spk[k].silent)return null;
+  const h=Math.round(rules.rate*BLEED_FR),q=(a,p)=>{const s=Float32Array.from(a).sort();return s[Math.min(s.length-1,Math.floor(s.length*p))]||0};
+  const env=w=>w.env||(w.env=bleedEnv(w.x,w.rate||rules.rate)),d=Math.round((pad[k]-pad[o])/h);
+  let L=env(spk[k]),R=env(spk[o]);if(d>0)R=R.subarray(Math.min(d,R.length));else if(d<0)L=L.subarray(Math.min(-d,L.length));
+  const n=Math.min(L.length,R.length),W=750,H=250;if(n<W+H)return null;const own=q(L,.95),top=q(R,.95);if(!own||!top)return null;
+  /* where does the other one really talk, and from which level on */
+  const win=[];for(let s=0;s+W<=n;s+=H){const r=Float32Array.from(R.subarray(s,s+W)).sort(),v=p=>r[Math.floor(W*p)];win.push(v(.85)>top*.25?[v(.8),v(.35)]:null)}
+  let found=null;const wl=new Float32Array(W),wq=new Float32Array(W);
+  for(const lag of [0,3,6,9,12,16,20,-4,-8]){let run=0,from=0;
+    win.forEach((lim,j)=>{let hit=false,a=0,b=0;const s=j*H;
+      if(lim){for(let i=Math.max(0,-lag);i<W&&s+i+lag<L.length;i++){const r=R[s+i];if(r>=lim[0])wl[a++]=L[s+i+lag];else if(r<=lim[1])wq[b++]=L[s+i+lag]}
+        if(a>=15&&b>=15){const fl=q(wl.subarray(0,a),.2),fq=q(wq.subarray(0,b),.2);hit=20*Math.log10((fl+1e-9)/(fq+1e-9))>=BLEED_DB+2&&20*Math.log10((fl+1e-9)/own)>-30}}
+      if(hit){if(!run)from=s;run++}else run=0;
+      if(run>=2&&(!found||from<found.from))found={from}})}
+  return found&&{sec:found.from*BLEED_FR+(d<0?-d*BLEED_FR:0)+pad[k]/rules.rate}}
+/* same files, same offset: same answer, so work it out once */
+function bleedReport(){const c=bleedReport.c;if(c&&c.v===waveVer&&c.a===spk[0]&&c.b===spk[1])return c.r;
+  const r=bleedReport2();bleedReport.c={v:waveVer,a:spk[0],b:spk[1],r};return r}
+function bleedReport2(){
   const out=[];
   for(const k of [0,1]){const r=measureBleed(k);if(!r)continue;
     const me='Speaker '+(k+1),them='Speaker '+(2-k);
-    if(r.db<BLEED_DB)out.push({cls:'ok',k,text:`✓ ${me} file: clean — ${them}'s voice not found`,r});
+    const late=r.db<BLEED_DB||r.ratioDb<=BLEED_FAINT?bleedStretch(k):null;
+    if(late)out.push({cls:'warn',k,iss:['warn','late',{a:k+1,b:2-k,t:T(late.sec)}],text:`⚠ ${me} file: ${them}'s voice seems to come in from about ${T(late.sec)}. Listen to that part. If you hear ${them}, record again.`,r});
+    else if(r.db<BLEED_DB||r.ratioDb<BLEED_NONE)out.push({cls:'ok',k,text:`✓ ${me} file: clean — ${them}'s voice not found`,r});
     else if(r.ratioDb<=BLEED_FAINT)out.push({cls:'warn',k,text:`⚠ ${me} file: ${them}'s voice is faintly audible (${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — listen once before submitting`,r});
-    else out.push({cls:'bad',k,text:`✗ ${me} file: ${them}'s voice is in this file (only ${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — cross-channel bleed, re-record ${me} with wired earphones`,r})}
+    else out.push({cls:'bad',k,iss:['stop','bleed',{a:k+1,b:2-k}],text:`✗ ${me} file: ${them}'s voice is in this file (only ${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — cross-channel bleed, re-record ${me} with wired earphones`,r})}
   return out}
 function showBleed(box){
   if(!box)return;const old=box.querySelector('#bleedRep');if(old)old.remove();
   const rows=bleedReport();if(!rows.length)return;
   const d=el('div',{id:'bleedRep',style:'margin-top:8px'});d.append(el('b',{textContent:'Cross-channel bleed'}));
-  rows.forEach(x=>d.append(el('div',{className:x.cls,style:'font-size:13px;margin:2px 0',textContent:x.text})));
-  if(rows.some(x=>x.cls==='bad'))d.append(el('div',{className:'bad',style:'font-size:13px;margin-top:4px;font-weight:600',textContent:'⛔ This pair cannot be uploaded — record the conversation again.'}));
+  rows.forEach(x=>d.append(x.iss?issueCard(...x.iss,spk[x.k].file&&spk[x.k].file.name):el('div',{className:x.cls,style:'font-size:13px;margin:2px 0',textContent:x.text})));
   box.append(d)}
+
+/* ====== LONG EMPTY PART ======
+   One speaker being quiet while the other talks is normal. Only time in which
+   NOBODY talks counts, so both files are read together, after alignment. */
+const EMPTY_SEC=10;
+function emptyParts(){const c=emptyParts.c;if(c&&c.v===waveVer&&c.a===spk[0]&&c.b===spk[1])return c.r;
+  const r=emptyParts2();emptyParts.c={v:waveVer,a:spk[0],b:spk[1],r};return r}
+function emptyParts2(){
+  if(!spk[0]||!spk[1])return null;
+  const h=Math.round(rules.rate*BLEED_FR),n=Math.floor(total/BLEED_FR),talk=new Uint8Array(n);
+  for(const k of [0,1]){const w=spk[k];if(w.silent)continue;
+    const e=w.env||(w.env=bleedEnv(w.x,w.rate||rules.rate)),top=pctOf(e,.97),thr=Math.max(.0005,Math.min(top*.06,Math.max(top*.02,pctOf(e,.1)*3))),o=Math.round(pad[k]/h);
+    /* a click is not talking: at least 5 of 8 neighbouring frames */
+    let c=0;for(let i=0;i<e.length;i++){c+=e[i]>thr;if(i>=8)c-=e[i-8]>thr;if(c>=5)for(let j=Math.max(0,i-7);j<=i;j++)if(j+o<n)talk[j+o]=1}}
+  const parts=[];let s=0,first=-1,last=-1;
+  for(let i=0;i<=n;i++){if(i<n&&!talk[i])continue;if((i-s)*BLEED_FR>=EMPTY_SEC)parts.push([s*BLEED_FR,i*BLEED_FR]);s=i+1;if(i<n){if(first<0)first=i;last=i}}
+  if(!parts.length||first<0)return null;
+  return{parts,talkLen:(last-first)*BLEED_FR}}
+const emptyIssue=e=>{const [a,b]=e.parts.reduce((m,x)=>x[1]-x[0]>m[1]-m[0]?x:m);return{t1:T(a),t2:T(b),s:Math.round(b-a),len:T(e.talkLen)}};
+function showEmpty(box){
+  if(!box)return;const old=box.querySelector('#emptyRep');if(old)old.remove();
+  const e=emptyParts();if(!e)return;
+  const d=issueCard('warn','empty',emptyIssue(e));d.id='emptyRep';box.append(d)}
 
 function onBothLoaded(){
   updateUploadSteps(1);
@@ -970,7 +1143,7 @@ function applyOffset(keep){
   Object.values(urls).forEach(URL.revokeObjectURL);urls={};setSrc($('#srcSelect').value);
   computeEnergy();
   if(!keep)autoCut();
-  if($('#pg-upload')&&$('#pg-upload').style.display!=='none')showBleed($('#report'))}
+  if($('#pg-upload')&&$('#pg-upload').style.display!=='none'){showBleed($('#report'));showEmpty($('#report'));paintSummary()}}
 $('#autoSync').onclick=()=>{if(confirm('Auto align will rebuild all cuts and clear your text. Continue?')){
   const d=findOffset();
   if(d===null){$('#syncMsg').className='warn';$('#syncMsg').textContent='Auto align failed. Set offset manually.'}
@@ -1062,7 +1235,15 @@ $('#uploadDriveBtn').onclick=async()=>{
   /* leak-proof: a file that carries the other speaker's voice never enters the dataset */
   const leak=bleedReport().filter(x=>x.cls==='bad');
   if(leak.length){$('#uploadMsg').className='bad';
-    $('#uploadMsg').textContent='⛔ Upload blocked — cross-channel bleed: '+leak.map(x=>'Speaker '+(x.k+1)+' file has Speaker '+(2-x.k)+"'s voice").join('; ')+'. Record this conversation again with wired earphones.';return}
+    $('#uploadMsg').textContent='⛔ Upload blocked: '+leak.map(x=>'Speaker '+(x.k+1)+' file has Speaker '+(2-x.k)+"'s voice").join('; ')+'. Record this conversation again with wired earphones.';return}
+  {const l=wrongLang();if(l&&!confirm(`The file name says ${l}, but this will be saved under ${c.language}.\n\nCancel = stop and log in with ${l}\nOK = the name is wrong, it really is ${c.language}`))return}
+  /* a converted file never enters the dataset; nobody should annotate it for nothing */
+  const fake=[0,1].filter(k=>spk[k]&&!spk[k].silent&&spk[k].depth&&!spk[k].depth.ok&&!spk[k].depth.ours);
+  if(fake.length){const who=fake.map(k=>'Speaker '+(k+1)).join(' and ');
+    if(currentUser.role!=='admin'||!confirm(`${who}: 16-bit sound saved as 24-bit. The client can reject it.\n\nUpload anyway? (admin only)`)){
+      $('#uploadMsg').className='bad';$('#uploadMsg').textContent=`⛔ Upload stopped: the ${who} file is 16-bit sound saved as 24-bit. Upload the original recording.`;return}}
+  {const e=emptyParts();if(e&&!confirm('⚠ '+issueText('empty_p',emptyIssue(e))+'\n'+issueText('empty_f')+(currentUser.role==='admin'?'\n\nApprove and upload?':'\n\nHas your admin approved this file?\n\nOK = yes, approved, upload it\nCancel = stop, I will ask the admin first'))){
+    $('#uploadMsg').className='warn';$('#uploadMsg').textContent='Upload stopped. Ask your admin about the empty part, then press the button again.';return}}
   if(busyBlock())return;
   updateUploadSteps(3);
   const unlock=()=>{busyJob='';$$('#pg-upload .card').forEach(x=>{x.inert=false})};
@@ -1231,7 +1412,9 @@ async function loadAudioForAnnotate(k,file){
       applyOffset(segs.length>0);
       if(!segs.length)autoCut();
       $('#annotateStatus').textContent='✓ Audio loaded. Start annotating.';$('#annotateStatus').className='ok';
-      showBleed($('#annotateStatus'));
+      showBleed($('#annotateStatus'));showEmpty($('#annotateStatus'));
+      [0,1].forEach(j=>{const x=spk[j],d=x&&!x.silent&&(x.depth=x.depth||realDepth(x));
+        if(d&&!d.ok&&!d.ours)$('#annotateStatus').append(issueCard('warn','fake24',{},x.file&&x.file.name))});
       setupAnnotateWorkspace()}}catch(e){alert(e.message)}}
 
 function setupAnnotateWorkspace(){

@@ -2,10 +2,11 @@
    Network-first so a deploy is picked up immediately,
    cache fallback so the app still opens offline. */
 
-const CACHE_NAME = 'voicecapture-v3';
+const CACHE_NAME = 'voicecapture-v4';
 const ASSETS = [
   'record.html',
   'record.js',
+  'rec-worklet.js',
   'peerjs.min.js',
   'config.js',
   'manifest.json'

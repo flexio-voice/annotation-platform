@@ -18,6 +18,9 @@ const AudioCtor = (typeof AudioContext !== 'undefined') ? AudioContext
 function makeAudioCtx(opts) {
   if (!AudioCtor) throw new Error('This browser does not support audio');
   var ctx;
+  /* Firefox before 148 cannot connect a mic to a context of another rate */
+  var ff = /Firefox\/(\d+)/.exec(navigator.userAgent || '');
+  if (ff && +ff[1] < 148) opts = null;
   try { ctx = new AudioCtor(opts || {}); }
   catch(e) { ctx = new AudioCtor(); }          // iOS rejects some option sets
   if (ctx.state === 'suspended' && ctx.resume) { try { ctx.resume(); } catch(e) {} }
@@ -29,7 +32,7 @@ function makeAudioCtx(opts) {
 function unlockAudioOnGesture() {
   function unlock() {
     [audioCtx, meterCtx, playbackCtx].forEach(function(c) {
-      if (c && c.state === 'suspended' && c.resume) { try { c.resume(); } catch(e) {} }
+      if (c && c.state !== 'running' && c.state !== 'closed' && c.resume) { try { c.resume(); } catch(e) {} }
     });
     var a = document.getElementById('remoteAudio');
     if (a && a.paused && a.srcObject) { a.play().catch(function(){}); }
@@ -37,7 +40,16 @@ function unlockAudioOnGesture() {
   ['touchend', 'click'].forEach(function(ev) {
     document.addEventListener(ev, unlock, { passive: true });
   });
+  document.addEventListener('visibilitychange', function() { if (!document.hidden) { unlock(); keepAwake(); } });
 }
+
+/* The phone must not sleep during a hands-free talk */
+let wakeLock = null;
+function keepAwake() {
+  if (!navigator.wakeLock || document.hidden || state === STATE.IDLE) return;
+  navigator.wakeLock.request('screen').then(function(l) { if (wakeLock) wakeLock.release().catch(function(){}); wakeLock = l; }).catch(function(){});
+}
+function letSleep() { if (wakeLock) { wakeLock.release().catch(function(){}); wakeLock = null; } }
 
 /* ====== SECURITY: anti-clickjacking (GitHub Pages can't send X-Frame-Options) ====== */
 try {
@@ -554,6 +566,8 @@ const RAW_AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainCo
 let micProcessing = { ec: null, ns: null, agc: null, raw: null, tier: -1, rate: null, native: null };
 
 function getMic() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+    return Promise.reject(new Error('This browser cannot use the microphone \u2014 open this link in Chrome or Safari'));
   var legacy = {
     googEchoCancellation: false, googAutoGainControl: false,
     googNoiseSuppression: false, googHighpassFilter: false,
@@ -593,13 +607,44 @@ function getMic() {
       readMicProcessing(stream, idx);
       return stream;
     }).catch(function(e) {
-      if (e.name === 'NotAllowedError') throw new Error('Mic permission denied — allow it in browser settings');
+      if (e.name === 'NotAllowedError') throw new Error('Microphone is blocked \u2014 allow it for this site (lock icon near the address) and in the phone/Windows privacy settings. Opened from WhatsApp or Instagram? Open the link in Chrome or Safari');
+      if (e.name === 'NotReadableError' && idx >= 3) throw new Error('Microphone is in use \u2014 close Zoom, Teams or the phone call, then try again');
       if (e.name === 'NotFoundError') throw new Error('Mic not found — connect a headset');
       idx++;
       return tryNext();
     });
   }
   return tryNext();
+}
+
+/* The mic was unplugged or taken away by the system */
+function watchMic(stream) {
+  var t = stream.getAudioTracks()[0]; if (!t) return;
+  t.onended = function() {
+    if (localStream !== stream) return;
+    deviceProblem = { kind: 'ended', text: 'The microphone was disconnected \u2014 plug it in and refresh this page' };
+    if (isRecording) { setStatus('\u26A0 The microphone was disconnected \u2014 the recording was stopped and saved', 'warning'); handleStopRecording(); }
+    renderSetupGate();
+  };
+}
+/* Earphones plugged in or removed: the old earphone result means nothing now */
+let deviceSig = '', deviceTimer = null;
+function onDeviceChange() {
+  clearTimeout(deviceTimer);
+  deviceTimer = setTimeout(function() {
+    navigator.mediaDevices.enumerateDevices().then(function(ds) {
+      var sig = ds.map(function(d) { return d.kind + d.deviceId + d.label; }).sort().join('|');
+      var first = !deviceSig, same = sig === deviceSig; deviceSig = sig;
+      if (first || same || (state !== STATE.CALL_ACTIVE && !isRecording)) return;
+      resetVolume();
+      if (localStream) detectBluetooth(localStream);
+      if (!isRecording) { hpResult = null; renderSetupGate(); autoHeadphoneCheck(600); }
+    }).catch(function(){});
+  }, 1200);
+}
+/* Runs by itself once the call is on; the button stays for a second try */
+function autoHeadphoneCheck(ms) {
+  setTimeout(function() { if (state === STATE.CALL_ACTIVE && !isRecording && !hpResult && !hpRunning && localStream) runHeadphoneCheck(); }, ms);
 }
 
 /* Read back what the device really did. A constraint is a request, not a
@@ -750,7 +795,7 @@ async function runHeadphoneCheck() {
   if (hpRunning) return hpResult;
   if (!localStream) { setHpUI('error', 'Mic not ready'); return null; }
   hpRunning = true;
-  setHpUI('running', 'Running test — stay silent for 2 seconds...');
+  setHpUI('running', 'Checking your earphones \u2014 a short beep, stay silent for 2 seconds...');
 
   var ctx = null, osc = null, gain = null;
   try {
@@ -861,9 +906,9 @@ let refAnalyser = null;
 let refTimer = null;
 let bleedResult = null;       // { db, ratioDb, verdict } | null
 
-function startRefCapture() {
-  refEnv = [];
-  bleedResult = null;
+function startRefCapture(goOn) {
+  if (!goOn) { refEnv = []; bleedResult = null; }
+  if (refTimer) { clearInterval(refTimer); refTimer = null; }
   if (!remoteStream || !audioCtx) return;
   try {
     refAnalyser = audioCtx.createAnalyser();
@@ -876,9 +921,12 @@ function startRefCapture() {
       refAnalyser.getFloatTimeDomainData(buf);
       var s = 0;
       for (var i = 0; i < buf.length; i++) s += buf[i] * buf[i];
-      refEnv.push(Math.sqrt(s / buf.length));
+      /* placed by recorded time, so a slow timer cannot shift it against the file */
+      var at = Math.floor(recordedSeconds() * 1000 / BLEED_FRAME_MS), v = Math.sqrt(s / buf.length);
+      while (refEnv.length < at) refEnv.push(v);
+      refEnv[at] = v;
     }, BLEED_FRAME_MS);
-  } catch(e) { refEnv = []; }
+  } catch(e) {}
 }
 
 function stopRefCapture() {
@@ -927,8 +975,105 @@ function analyzeBleed(localEnv, remoteEnv) {
   return {
     db: db,
     ratioDb: ratioDb,
+    floorLoud: floorLoud,
     verdict: db >= BLEED_WARN_DB ? 'bleed' : 'clean'
   };
+}
+
+/* A leak that starts midway: the whole-file measure needs most of the file
+   to leak, so also look at 30 s stretches. Two neighbouring ones must agree
+   at the same delay, and the other person must really be talking in them. */
+const BLEED_WIN = 750, BLEED_HOP = 250;          // 30 s, 10 s
+function bleedStretch(loc, rem) {
+  var n = Math.min(loc.length, rem.length);
+  if (n < BLEED_WIN + BLEED_HOP) return null;
+  var up = function(a, b) { return a - b; };
+  var own = pct(loc.slice(0, n).sort(up), 0.95), top = pct(rem.slice(0, n).sort(up), 0.95);
+  if (own <= 0 || top <= 0) return null;
+  var lags = [0, 3, 6, 9, 12, 16, 20, -4, -8], found = null;
+  lags.forEach(function(lag) {
+    var run = 0, from = 0, worst = -99;
+    for (var s = 0; s + BLEED_WIN <= n; s += BLEED_HOP) {
+      var a = Math.max(0, s + Math.max(0, lag)), b = a - lag;
+      var L = loc.slice(a, a + BLEED_WIN), R = rem.slice(b, b + BLEED_WIN), hit = false;
+      if (b >= 0 && L.length > 600 && R.length > 600 && pct(R.slice().sort(up), 0.85) > top * 0.25) {
+        var r = analyzeBleed(L, R);
+        if (r) { var ratio = 20 * Math.log10((r.floorLoud + 1e-9) / own); hit = r.db >= BLEED_WARN_DB + 2 && ratio > -30; if (hit) worst = Math.max(worst, ratio); }
+      }
+      if (hit) { if (!run) from = s; run++; } else { run = 0; worst = -99; }
+      if (run >= 2 && (!found || from < found.from || (from === found.from && worst > found.ratioDb))) found = { from: from, sec: Math.round(from * BLEED_FRAME_MS / 1000), ratioDb: worst };
+    }
+  });
+  return found;
+}
+
+/* The verdict on a finished file: the whole of it, then stretch by stretch */
+async function judgeFile(loc, rem, stop) {
+  var best = null;
+  for (var sft = -10; sft <= 30; sft++) {           // rem frame j appears in loc at j + sft
+    if (sft % 4 === 0) { await new Promise(function(r) { setTimeout(r, 0); }); if (stop && stop()) return null; }
+    var L = sft >= 0 ? loc.slice(sft) : loc, R = sft >= 0 ? rem : rem.slice(-sft);
+    var r = analyzeBleed(L, R);
+    if (r && (!best || r.db > best.db)) best = r;
+  }
+  if (!best) return null;
+  best.verdict = best.db < BLEED_WARN_DB ? 'clean' : best.ratioDb <= PAIR_FAINT_DB ? 'faint' : 'bleed';
+  if (best.verdict !== 'bleed') {
+    var w = bleedStretch(loc, rem);
+    if (w) { best.verdict = 'bleed'; best.from = w.sec; best.ratioDb = w.ratioDb; }
+  }
+  return best;
+}
+const fromText = function(r) { return r && r.from ? ' from about ' + fmtTime(r.from) : ''; };
+
+/* ============================================================
+   AUTOMATIC VOLUME
+   A leak is the other person's sound leaving this earphone and landing
+   in this mic. The file must stay raw, so the only clean cure is less
+   sound: when a leak is measured, their voice is turned down a little,
+   just as much as needed and never below a level that is easy to follow.
+   If that does not stop it, the volume goes back to normal (turning it
+   down is not the answer) and the person is told what to change.
+   ============================================================ */
+const VOL_MAX_CUT = 10, VOL_FLOOR = 0.012;       // dB; quietest speech level we allow
+let vol = { cut: 0, leak0: null, off: false, why: '' };
+function volGain() { return Math.pow(10, -vol.cut / 20); }
+function applyVolume() {
+  var a = $('#remoteAudio'), g = volGain();
+  if (a) { try { a.volume = g; } catch(e) {} }
+  if (ca && ca.gain) { try { ca.gain.gain.setTargetAtTime(ca.boost * g, meterCtx.currentTime, 0.3); } catch(e) {} }
+  renderVolume();
+}
+function resetVolume() { vol = { cut: 0, leak0: null, off: false, why: '' }; applyVolume(); }
+/* returns true when it changed something and the leak should be measured again */
+function turnDown(r) {
+  if (vol.off || isIOSDevice()) return false;       // iPhones do not let a page set the volume
+  var leak = 20 * Math.log10(r.floorLoud + 1e-9);
+  if (vol.leak0 === null) vol.leak0 = leak;
+  var room = VOL_MAX_CUT;
+  if (ca && ca.theirSpeech.length >= 12) room = Math.min(room, Math.max(0, 20 * Math.log10(caMedian(ca.theirSpeech) * ca.boost / VOL_FLOOR)));
+  if (vol.cut >= room - 1) {
+    vol.off = true;
+    vol.why = vol.cut >= 6 && vol.leak0 - leak < 0.4 * vol.cut ? 'room' : 'loud';
+    if (!isRecording) { vol.cut = 0; applyVolume(); }
+    return false;
+  }
+  vol.cut = Math.min(room, vol.cut + Math.max(4, Math.min(8, r.ratioDb + 36)));
+  applyVolume();
+  return true;
+}
+function renderVolume() {
+  var e = document.getElementById('volRow'), st = $('#status');
+  if (vol.cut <= 0 || !st) { if (e) e.style.display = 'none'; return; }
+  if (!e) {
+    e = document.createElement('div'); e.id = 'volRow';
+    var t = document.createElement('span'), b = document.createElement('button');
+    b.type = 'button'; b.textContent = '\uD83D\uDD0A Louder';
+    b.onclick = function() { vol.cut = Math.max(0, vol.cut - 4); vol.off = true; applyVolume(); };
+    e.appendChild(t); e.appendChild(b); st.parentNode.insertBefore(e, st.nextSibling);
+  }
+  e.firstChild.textContent = '\uD83D\uDD09 ' + (myRole === 'host' ? 'Speaker 2' : 'Speaker 1') + '\u2019s sound was turned down a little so it does not enter your file.';
+  e.style.display = '';
 }
 
 /* ============================================================
@@ -953,15 +1098,23 @@ function mySetupItems() {
   items.push(deviceProblem
     ? { key: 'mic', state: 'bad', text: deviceProblem.text }
     : { key: 'mic', state: 'ok', text: 'Microphone OK' + (micProcessing.rate ? ' (' + Math.round(micProcessing.rate / 100) / 10 + ' kHz)' : '') });
-  if (!hpResult) items.push({ key: 'hp', state: 'todo', text: 'Tap \u201CRun Headphone Check\u201D' });
-  else if (hpResult.heard) items.push({ key: 'hp', state: 'bad', text: 'Loudspeaker detected \u2014 plug in earphones, then run the check again' });
+  /* a borderline tone, but the real voice measured clean: the voice decides */
+  var hpFine = hpResult && hpResult.heard && hpResult.couplingDb >= 30 && liveBleed.state === 'ok';
+  if (hpRunning) items.push({ key: 'hp', state: 'wait', text: 'Checking your earphones\u2026 stay silent for 2 seconds' });
+  else if (!hpResult) items.push({ key: 'hp', state: 'todo', text: 'Tap \u201CRun Headphone Check\u201D' });
+  else if (hpResult.heard && !hpFine) items.push({ key: 'hp', state: 'bad', text: 'Loudspeaker detected \u2014 plug in earphones, then run the check again' });
   else items.push({ key: 'hp', state: 'ok', text: 'Earphones OK' });
   var b = liveBleed.state;
   if (b === 'ok') items.push({ key: 'leak', state: 'ok', text: 'No leak \u2014 ' + other + '\u2019s voice is not reaching this mic' });
   else if (b === 'warn') items.push({ key: 'leak', state: 'ok', text: liveBleed.heard >= 20 ? 'Leak could not be measured clearly \u2014 keep the volume low' : 'Faint leak only \u2014 keep the volume low' });
-  else if (b === 'bad') items.push({ key: 'leak', state: 'bad', text: other + '\u2019s voice is reaching this mic \u2014 use wired earphones and lower the volume' });
+  else if (b === 'bad') items.push({ key: 'leak', state: 'bad', text: other + '\u2019s voice is reaching this mic \u2014 ' + leakAdvice() });
   else items.push({ key: 'leak', state: 'wait', text: 'Leak check: both of you say a few sentences' });
   return items;
+}
+function leakAdvice() {
+  if (vol.why === 'room') return 'you are sitting too close to each other. Sit in two separate rooms';
+  if (isIOSDevice()) return 'wear earphones and press the volume-down button two or three times';
+  return 'wear earphones (not the loudspeaker), or push them in properly';
 }
 function itemsReady(items) { return !!items && items.length > 0 && items.every(function(i) { return i.state === 'ok'; }); }
 function sanitizePeerSetup(d) {
@@ -984,7 +1137,7 @@ function onPeerSetup(d) {
 function broadcastSetup() {
   var items = mySetupItems();
   sendData({ type: 'setup', ready: itemsReady(items), items: items,
-             qcBleed: bleedResult ? bleedResult.verdict : null,
+             qcBleed: bleedResult ? (bleedResult.verdict === 'bleed' ? 'bleed' : 'clean') : null,
              talk: !!(ca && Date.now() - ca.lastTalk < 1500), noAudio: !!(ca && ca.noAudio) });
 }
 function peerItems() {
@@ -1049,15 +1202,18 @@ function renderRecordingAlarm(mine, theirs) {
   var other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
   var meBad = mine.some(function(i) { return i.key === 'leak' && i.state === 'bad'; });
   var themBad = theirs.some(function(i) { return i.key === 'leak' && i.state === 'bad'; });
-  if (!isRecording || gateOff() || (!meBad && !themBad)) { if (a) a.style.display = 'none'; return; }
+  var micBad = mine.filter(function(i) { return i.key === 'mic' && i.state === 'bad'; })[0];
+  var micThem = theirs.some(function(i) { return i.key === 'mic' && i.state === 'bad'; });
+  if (!isRecording || gateOff() || (!meBad && !themBad && !micBad && !micThem)) { if (a) a.style.display = 'none'; return; }
   if (!a) {
     a = document.createElement('div'); a.id = 'leakAlarm';
     a.style.cssText = 'margin:10px 0;padding:12px;border-radius:var(--radius-sm);background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.5);color:var(--red);font-weight:600;font-size:14px;line-height:1.5;';
     scr.insertBefore(a, scr.firstChild);
   }
   a.style.display = 'block';
+  if (micBad || micThem) { a.textContent = '\u26D4 ' + (micBad ? micBad.text : other + '\u2019s microphone has a problem') + '. Stop, fix it and record again.'; return; }
   a.textContent = '\u26D4 Leak detected \u2014 ' + (meBad ? other + '\u2019s voice is reaching YOUR mic' : 'the other voice is reaching ' + other + '\u2019s mic') +
-    '. This recording will be rejected: stop, fix the earphones/volume, and record again.';
+    '. This recording will be rejected: stop, ' + (meBad ? leakAdvice() : 'check the earphones') + ', and record again.';
 }
 function startSetupGate() {
   stopSetupGate();
@@ -1128,7 +1284,7 @@ function startLiveBleed() {
 }
 function evalLiveBleed(other) {
   var L = liveBleed.loc, R = liveBleed.rem, n = L.length;
-  if (n < 150) return;
+  if (n < (vol.cut ? 250 : 150)) return;
   /* only judge once the other person has really spoken */
   var rs = R.slice().sort(function(a, b) { return a - b; });
   if (pct(rs, 0.95) < 0.0004) { liveBleed.heard = 0; return; }        // no voice has arrived
@@ -1149,6 +1305,16 @@ function evalLiveBleed(other) {
   }
   if (!best) return;
   var verdict = best.db < BLEED_WARN_DB ? 'ok' : best.ratioDb <= LIVE_BLEED_FAINT_DB ? 'warn' : 'bad';
+  /* the leak is judged against this person's own voice, so wait until they have spoken */
+  if (verdict === 'bad' && ca && ca.mySpeech.length < 12) {
+    if (liveBleed.state !== 'bad') setLiveBleedUI('wait', '\uD83C\uDFA7 Bleed check: now you say a few sentences too');
+    return;
+  }
+  if (best.db >= BLEED_WARN_DB && best.ratioDb > -34 && turnDown(best)) {
+    liveBleed.loc = []; liveBleed.rem = []; liveBleed.clean = 0;
+    setLiveBleedUI('wait', '\uD83D\uDD09 ' + other + '\u2019s voice was reaching your mic, so it was turned down a little. Keep talking \u2014 checking again\u2026');
+    return;
+  }
   /* sticky: once a leak is seen it stays red until 3 clean checks in a row (6 s),
      so a moment of silence can never flash green and unlock Record */
   if (verdict === 'bad') liveBleed.clean = 0;
@@ -1158,7 +1324,7 @@ function evalLiveBleed(other) {
   else if (verdict === 'warn')
     setLiveBleedUI('warn', '\u26A0 Bleed check: ' + other + '\u2019s voice is faintly reaching your mic \u2014 lower the volume');
   else
-    setLiveBleedUI('bad', '\u2717 ' + other + '\u2019s voice is reaching your mic \u2014 your file will have both voices. Use wired earphones (not laptop/phone speaker) and lower the volume.');
+    setLiveBleedUI('bad', '\u2717 ' + other + '\u2019s voice is reaching your mic \u2014 your file will have both voices. To fix it: ' + leakAdvice() + '.');
 }
 function stopLiveBleed() {
   if (liveBleed.timer) { clearInterval(liveBleed.timer); liveBleed.timer = null; }
@@ -1333,29 +1499,28 @@ function startMeter(stream) {
   } catch(e) {}
 }
 
-function meterTick() {
+let meterLast = 0;
+function meterTick(ts) {
   if (!meterAnalyser) return;
+  meterRaf = requestAnimationFrame(meterTick);
+  if (ts && ts - meterLast < 100) return;            // ten times a second looks the same and costs a sixth
+  meterLast = ts || 0;
   try {
     meterAnalyser.getByteFrequencyData(meterData);
     var sum = 0, len = meterData.length;
     for (var i = 0; i < len; i++) sum += meterData[i];
-    var pct = Math.min(100, (sum / len / 128) * 100);
+    var pct = Math.min(100, (sum / len / 128) * 100), str = Math.round(pct) + '%';
     var color = pct > 80 ? '#ef4444' : pct > 50 ? '#f59e0b' : '#22c55e';
-
-    // Cache DOM refs on first use
     if (!cachedLevelBars) cachedLevelBars = $$('.level-bar');
     if (!cachedLevelVals) cachedLevelVals = $$('[id^="levelVal"]');
-
     for (var j = 0; j < cachedLevelBars.length; j++) {
-      cachedLevelBars[j].style.width = pct + '%';
-      cachedLevelBars[j].style.background = color;
+      if (cachedLevelBars[j].id === 'ftBar' || cachedLevelBars[j].offsetParent === null) continue;
+      cachedLevelBars[j].style.width = str;
+      if (cachedLevelBars[j].dataset.c !== color) { cachedLevelBars[j].dataset.c = color; cachedLevelBars[j].style.background = color; }
     }
-    var pctStr = Math.round(pct) + '%';
-    for (var k = 0; k < cachedLevelVals.length; k++) {
-      cachedLevelVals[k].textContent = pctStr;
-    }
+    for (var k = 0; k < cachedLevelVals.length; k++)
+      if (cachedLevelVals[k].offsetParent !== null && cachedLevelVals[k].textContent !== str) cachedLevelVals[k].textContent = str;
   } catch(e) {}
-  meterRaf = requestAnimationFrame(meterTick);
 }
 
 function stopMeter() {
@@ -1587,14 +1752,14 @@ function flushPendingMessages() {
 }
 
 /* ====== RECORDING ENGINE ====== */
-var WORKLET_CODE = 'class R extends AudioWorkletProcessor{process(i){const d=i[0];if(d&&d[0]&&d[0].length>0)this.port.postMessage({s:new Float32Array(d[0])});return true}}registerProcessor("rp",R);';
-
+let stopping = false, recFlushed = null, recRate = SAMPLE_RATE;
 function startRecording(stream) {
   recordedChunks = [];
   totalSamplesRecorded = 0;
   dropWarned = false;
 
   audioCtx = makeAudioCtx({ sampleRate: SAMPLE_RATE });
+  recRate = audioCtx.sampleRate || SAMPLE_RATE;
 
   var source = audioCtx.createMediaStreamSource(stream);
   var useWorklet = false;
@@ -1622,13 +1787,13 @@ function startRecording(stream) {
     startTimer();
   }
 
+  /* its own file: the page's security rule refuses code from a blob: address,
+     which used to push every recording onto the busy main thread */
   try {
-    var blob = new Blob([WORKLET_CODE], { type: 'application/javascript' });
-    var url = URL.createObjectURL(blob);
-    audioCtx.audioWorklet.addModule(url).then(function() {
-      URL.revokeObjectURL(url);
-      workletNode = new AudioWorkletNode(audioCtx, 'rp');
+    audioCtx.audioWorklet.addModule('rec-worklet.js').then(function() {
+      workletNode = new AudioWorkletNode(audioCtx, 'rp', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: 'explicit' });
       workletNode.port.onmessage = function(e) {
+        if (e.data.done) { if (recFlushed) recFlushed(); return; }
         if (!isRecording) return;
         recordedChunks.push(e.data.s);
         totalSamplesRecorded += e.data.s.length;
@@ -1637,13 +1802,16 @@ function startRecording(stream) {
       workletNode.connect(audioCtx.destination);
       useWorklet = true;
       afterWorkletAttempt();
-    }).catch(function() {
-      URL.revokeObjectURL(url);
-      afterWorkletAttempt();
-    });
+    }).catch(function() { afterWorkletAttempt(); });
   } catch(e) {
     afterWorkletAttempt();
   }
+}
+
+/* the last few milliseconds are still in the recorder when Stop is pressed */
+function flushRecorder() {
+  if (!workletNode) return Promise.resolve();
+  return new Promise(function(r) { recFlushed = r; workletNode.port.postMessage(0); setTimeout(r, 400); });
 }
 
 function stopRecording() {
@@ -1776,6 +1944,20 @@ function updateTimer() {
   if (elapsed >= SAFETY_MAX) handleStopRecording();
 }
 
+/* ====== DOES THE BROWSER GIVE MORE THAN 16 BITS? ======
+   Older Chrome (Windows and Mac before 147) and a mic set to 16-bit in Windows
+   hand over 16-bit sound. The file is then 24-bit only in name. Seen by the fine
+   levels near zero: 16-bit sound leaves almost all of them empty. */
+const MIC16_HELP = 'update Chrome and set this mic to \u201C24 bit, 48000 Hz\u201D (Windows: Sound settings \u2192 microphone \u2192 Advanced)';
+function levelBook() { return { h: new Uint8Array(4097), n: 0, used: 0 }; }
+function levelAdd(k, x) {
+  for (var i = 0; i < x.length; i++) {
+    var v = Math.round(x[i] * 8388608);
+    if (v && v >= -2048 && v <= 2048) { k.n++; if (!k.h[v + 2048]) { k.h[v + 2048] = 1; k.used++; } }
+  }
+}
+function levelVerdict(k) { return k.n < 24000 ? 0 : k.used < 1200 ? 16 : 24; }    // 0 = not enough quiet sound yet
+
 /* ====== QUALITY CHECK ====== */
 function analyzeRecording(samples, sampleRate) {
   var duration = samples.length / sampleRate;
@@ -1821,8 +2003,7 @@ function analyzeRecording(samples, sampleRate) {
   if (bleedResult) {
     if (bleedResult.verdict === 'bleed') {
       checks.push({ pass: false, label: 'Cross-channel Bleed',
-        detail: 'Other speaker\'s voice found in this file (+' + bleedResult.db.toFixed(0) +
-                ' dB, their voice is ' + Math.abs(bleedResult.ratioDb).toFixed(0) + ' dB below yours) \u2014 use headphones' });
+        detail: 'Other speaker\'s voice found in this file' + fromText(bleedResult) + ' (their voice is ' + Math.abs(bleedResult.ratioDb).toFixed(0) + ' dB below yours) \u2014 use headphones' });
     } else {
       checks.push({ pass: true, label: 'Cross-channel Bleed',
         detail: 'Measured \u2014 no other speaker voice detected (' + bleedResult.db.toFixed(0) + ' dB)' });
@@ -1850,13 +2031,12 @@ function analyzeRecording(samples, sampleRate) {
     checks.push({ pass: true, label: 'Native Sample Rate', detail: '48 kHz direct from mic \u2014 no resampling' });
   }
 
-  if (peakDb > -3) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 clipping risk!' });
-  else if (peakDb < -30) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 too quiet' });
-  else checks.push({ pass: true, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2713' });
+  var book = levelBook(); levelAdd(book, samples);
+  if (levelVerdict(book) === 16) checks.push({ pass: true, label: 'Real Bit Depth', detail: '\u26A0 The browser gave 16-bit sound, so this 24-bit file has 16 real bits. Before the next recording: ' + MIC16_HELP });
+  else if (levelVerdict(book) === 24) checks.push({ pass: true, label: 'Real Bit Depth', detail: 'More than 16 real bits from the mic \u2713' });
 
-  checks.push(clipPct > 0.1
-    ? { pass: false, label: 'Clipping', detail: clipPct.toFixed(2) + '% clipped' }
-    : { pass: true, label: 'Clipping', detail: 'No clipping \u2713' });
+  if (peakDb < -30) checks.push({ pass: false, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2014 too quiet' });
+  else checks.push({ pass: true, label: 'Peak Level', detail: peakDb.toFixed(1) + ' dB \u2713' });
 
   /* Each file holds ONE speaker, who is quiet while the other talks, so
      40\u201360% silence is a normal conversation. Only flag the case where
@@ -1865,24 +2045,8 @@ function analyzeRecording(samples, sampleRate) {
     ? { pass: false, label: 'Silence', detail: silencePct.toFixed(0) + '% silent \u2014 this speaker barely spoke' }
     : { pass: true, label: 'Silence', detail: silencePct.toFixed(0) + '% silence \u2014 normal for a conversation \u2713' });
 
-  /* Background noise: raw audio cannot be cleaned, so measure it.
-     Speech level (95th pct of 40 ms frames) vs room floor (10th pct). */
-  try {
-    var nenv = localEnvelopeFrom(samples, sampleRate).filter(function(v){ return v > 0; })
-      .map(function(v){ return 20 * Math.log10(v); }).sort(function(a, b){ return a - b; });
-    if (nenv.length > 50) {
-      var nFloor = pct(nenv, 0.10), nSpeech = pct(nenv, 0.95), snr = nSpeech - nFloor;
-      checks.push(snr < NOISE_FAIL_DB
-        ? { pass: false, label: 'Background Noise', detail: 'Very noisy \u2014 voice only ' + snr.toFixed(0) + ' dB above the room noise (' + nFloor.toFixed(0) + ' dBFS). Find a quieter room.' }
-        : snr < NOISE_WARN_DB
-          ? { pass: true, label: 'Background Noise', detail: '\u26A0 Noticeable room noise \u2014 voice ' + snr.toFixed(0) + ' dB above it. Listen once.' }
-          : { pass: true, label: 'Background Noise', detail: 'Quiet room \u2014 voice ' + snr.toFixed(0) + ' dB above the noise \u2713' });
-    }
-  } catch(e) {}
-
   return { duration: duration, peakDb: peakDb, clipPct: clipPct, silencePct: silencePct, checks: checks, allPass: checks.every(function(c){return c.pass}) };
 }
-const NOISE_FAIL_DB = 15, NOISE_WARN_DB = 25;
 
 /* ====== WAVEFORM ====== */
 function drawWaveform(canvas, samples, sampleRate) {
@@ -1936,15 +2100,19 @@ function playRecording(samples) {
     playbackSource.start(0, playbackOffset);
     playbackStartTime = playbackCtx.currentTime - playbackOffset;
     isPlaying = true;
-    playbackSource.onended = function() { isPlaying = false; playbackOffset = 0; updatePlaybackUI(); };
+    playbackSource.onended = function() { isPlaying = false; playbackOffset = 0; closePlayback(); updatePlaybackUI(); };
     updatePlaybackUI();
     playbackTick();
   } catch(e) { setStatus('Playback error: ' + e.message, 'error'); }
 }
 
+function closePlayback() {
+  if (playbackSource) { playbackSource.onended = null; try { playbackSource.stop(); } catch(e) {} playbackSource = null; }
+  if (playbackCtx) { try { playbackCtx.close(); } catch(e) {} playbackCtx = null; }
+}
 function stopPlayback() {
-  if (playbackSource) { try { playbackSource.stop(); } catch(e) {} }
-  if (playbackCtx) playbackOffset = playbackCtx.currentTime - playbackStartTime;
+  if (isPlaying && playbackCtx) playbackOffset = playbackCtx.currentTime - playbackStartTime;
+  closePlayback();
   isPlaying = false;
   if (playbackRaf) { cancelAnimationFrame(playbackRaf); playbackRaf = null; }
   updatePlaybackUI();
@@ -2514,7 +2682,7 @@ function setupConn(c) {
     if (isRecording) {
       setStatus('\u26A0 Peer disconnect \u2014 recording continues', 'warning');
     } else if (state === STATE.CALL_ACTIVE) {
-      setStatus('\\u26A0 The other speaker left \\u2014 waiting for them to come back', 'warning');
+      setStatus('\u26A0 The other speaker left \u2014 waiting for them to come back', 'warning');
     }
     /* The room is NOT torn down: the host keeps its code so a refreshed
        guest can walk back in, and a guest keeps knocking at the host. */
@@ -2609,7 +2777,7 @@ function startCallAudio() {
   if (!meterCtx || !localStream || !remoteStream) return;
   try {
     ca = { raw: caTap(localStream), rem: caTap(remoteStream), call: null, callOf: null, buf: new Float32Array(2048),
-           rawHist: [], remHist: [], calPrev: 0, dead: 0, zero: 0, rawZero: 0, remHot: 0, lastTalk: 0,
+           book: levelBook(), rawHist: [], remHist: [], calPrev: 0, dead: 0, zero: 0, rawZero: 0, remHot: 0, lastTalk: 0,
            lastArrive: 0, lost: 0, noAudio: false, mySpeech: [], theirSpeech: [], blocked: false, boost: 1, gain: null, since: Date.now() };
     ca.timer = setInterval(caTick, 250);
   } catch(e) { ca = null; }
@@ -2635,7 +2803,9 @@ function caTick() {
     ca.call = callTrack ? caTap(new MediaStream([callTrack])) : null;
     return;
   }
-  var raw = caRms(ca.raw.an, ca.buf), rem = caRms(ca.rem.an, ca.buf);
+  var raw = caRms(ca.raw.an, ca.buf);
+  if (ca.book.n < 60000) levelAdd(ca.book, ca.buf);
+  var rem = caRms(ca.rem.an, ca.buf);
   ca.rawHist.push(raw); if (ca.rawHist.length > 80) ca.rawHist.shift();
   ca.remHist.push(rem); if (ca.remHist.length > 80) ca.remHist.shift();
   var talking = raw > 0.0008 && raw > 3 * caFloor(ca.rawHist);
@@ -2688,7 +2858,7 @@ function caBoost(audio) {
       var lim = meterCtx.createDynamicsCompressor(); lim.threshold.value = -12; lim.ratio.value = 12; lim.attack.value = 0.003; lim.release.value = 0.15;
       ca.rem.src.connect(ca.gain); ca.gain.connect(lim); lim.connect(meterCtx.destination);
     }
-    ca.boost = want; ca.gain.gain.setTargetAtTime(want, meterCtx.currentTime, 0.4);
+    ca.boost = want; ca.gain.gain.setTargetAtTime(want * volGain(), meterCtx.currentTime, 0.4);
     if (audio) audio.muted = true;                     // heard through the boosted path instead
   } catch(e) { if (audio) audio.muted = false; }
 }
@@ -2723,6 +2893,7 @@ function callAudioLines() {
     out.push({ state: 'ok', text: other + '\u2019s voice is arriving. Can\u2019t hear it? Raise your volume and check the output device in Sound settings' });
     if (ca.theirSpeech.length >= 12 && caMedian(ca.theirSpeech) < 0.008) out.push({ state: 'wait', text: other + '\u2019s mic is very quiet \u2014 ask them to raise their input volume' });
   }
+  if (levelVerdict(ca.book) === 16) out.push({ state: 'todo', text: 'This browser gives only 16-bit sound. For true 24-bit: ' + MIC16_HELP });
   if (ca.mySpeech.length >= 12 && caMedian(ca.mySpeech) < 0.006) out.push({ state: 'bad', text: 'Your mic is very quiet \u2014 raise the input volume to 90\u2013100 in Sound settings, or bring the mic closer' });
   return out;
 }
@@ -2762,6 +2933,7 @@ function setupMediaConn(call) {
     if (mediaConn !== call) return;
     remoteStream = remote;
     applyCallTrack(call);
+    if (isRecording) startRefCapture(true);
     setTimeout(function(){ if (mediaConn === call) { startLiveBleed(); startCallAudio(); } }, 300);
     var audio = $('#remoteAudio');
     if (audio) {
@@ -2801,7 +2973,7 @@ async function handleCreateRoom(resumeCode) {
   setStatus('Creating room...', 'info');
 
   getMic().then(function(stream) {
-    localStream = stream;
+    localStream = stream; watchMic(stream);
     startMeter(localStream);
     setupCallEchoControl();
 
@@ -2895,7 +3067,7 @@ async function handleJoinRoom(resumeCode) {
   setStatus('Connecting...', 'info');
 
   getMic().then(function(stream) {
-    localStream = stream;
+    localStream = stream; watchMic(stream);
     startMeter(localStream);
     setupCallEchoControl();
 
@@ -2955,8 +3127,13 @@ function onCallConnected() {
   }
 
   // Start network quality monitoring
+  resetVolume();
+  keepAwake();
+  deviceSig = ''; if (navigator.mediaDevices.enumerateDevices) onDeviceChange();
   startNetStats();
   startSetupGate();
+  /* one after the other, so neither hears the other's beep */
+  autoHeadphoneCheck(myRole === 'host' ? 1500 : 5000);
 }
 
 function handleStartRecording() {
@@ -2983,10 +3160,24 @@ function startRecordingLocal() {
 }
 
 function handleStopRecording() {
-  if (!isRecording) return;
-  stopRecording();
+  if (!isRecording || stopping) return;
+  stopping = true;
   sendData({ type: 'stopRecording' });
-  processRecording();
+  flushRecorder().then(function() {
+    stopping = false;
+    if (!isRecording) return;
+    stopRecording();
+    processRecording();
+  });
+}
+
+/* A device that cannot run at 48 kHz: convert once, at the end, and say so in the check */
+function toProjectRate(samples, rate) {
+  var n = Math.round(samples.length * SAMPLE_RATE / rate), Off = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  var ctx = new Off(1, n, SAMPLE_RATE), buf = ctx.createBuffer(1, samples.length, rate), src = ctx.createBufferSource();
+  buf.getChannelData(0).set(samples); src.buffer = buf; src.connect(ctx.destination); src.start();
+  if (micProcessing.native !== false) { micProcessing.native = false; micProcessing.rate = rate; }
+  return new Promise(function(ok, no) { ctx.oncomplete = function(e) { ok(e.renderedBuffer.getChannelData(0)); }; var p = ctx.startRendering(); if (p && p.catch) p.catch(no); });
 }
 
 function processRecording() {
@@ -2995,14 +3186,15 @@ function processRecording() {
   showScreen('processingScreen');
   stopNetStats();
 
-  setTimeout(function() {
+  setTimeout(async function() {
     try {
       var samples = getRecordedSamples();
-      recordedSamplesCache = samples;
       recordedChunks = [];
+      if (recRate !== SAMPLE_RATE) samples = await toProjectRate(samples, recRate);
+      recordedSamplesCache = samples;
 
       try {
-        bleedResult = analyzeBleed(localEnvelopeFrom(samples, SAMPLE_RATE), refEnv);
+        bleedResult = await judgeFile(localEnvelopeFrom(samples, SAMPLE_RATE), refEnv);
       } catch(e) { bleedResult = null; }
 
       var analysis = analyzeRecording(samples, SAMPLE_RATE);
@@ -3038,7 +3230,7 @@ function showQualityCheck(analysis, samples) {
   var rrb = $('#reRecordBtn');
   if (rrb) rrb.disabled = false;
   setupTransferCard();
-  pairBleed = null;
+  pairBleed = null; pairBusy = false;
   updateHandoffButton();
   if (peerWavBlob) setTimeout(runPairCheck, 0);
 
@@ -3123,27 +3315,21 @@ function wavToFloat(buf) {
   }
   return { x: x, rate: fmt.rate };
 }
-function pairOne(loc, rem) {
-  var best = null;
-  for (var sft = -10; sft <= 30; sft++) {           // rem frame j appears in loc at j + sft
-    var L = sft >= 0 ? loc.slice(sft) : loc;
-    var R = sft >= 0 ? rem : rem.slice(-sft);
-    var r = analyzeBleed(L, R);
-    if (r && (!best || r.db > best.db)) best = r;
-  }
-  if (!best) return null;
-  best.verdict = best.db < BLEED_WARN_DB ? 'clean' : best.ratioDb <= PAIR_FAINT_DB ? 'faint' : 'bleed';
-  return best;
-}
-function runPairCheck() {
+let pairBusy = false;
+async function runPairCheck() {
   if (myRole !== 'host' || !recordedSamplesCache || !peerWavBlob) return;
-  peerWavBlob.arrayBuffer().then(function(buf) {
-    var peer = wavToFloat(buf); if (!peer) return;
-    var a = localEnvelopeFrom(recordedSamplesCache, SAMPLE_RATE), b = localEnvelopeFrom(peer.x, peer.rate);
-    pairBleed = { spk1: pairOne(a, b), spk2: pairOne(b, a) };
-    renderPairCheck();
-    updateHandoffButton();
-  }).catch(function() {});
+  var mine = recordedSamplesCache, theirs = peerWavBlob;
+  var old = function() { return mine !== recordedSamplesCache || theirs !== peerWavBlob; };
+  pairBusy = true; updateHandoffButton();
+  try {
+    var peer = wavToFloat(await theirs.arrayBuffer());
+    if (peer && !old()) {
+      var a = localEnvelopeFrom(mine, SAMPLE_RATE), b = localEnvelopeFrom(peer.x, peer.rate);
+      var r = { spk1: await judgeFile(a, b, old), spk2: await judgeFile(b, a, old) };
+      if (!old()) { pairBleed = r; renderPairCheck(); }
+    }
+  } catch(e) {}
+  if (!old()) { pairBusy = false; updateHandoffButton(); }
 }
 function renderPairCheck() {
   var box = $('#qcChecks'); if (!box || !pairBleed) return;
@@ -3159,7 +3345,7 @@ function renderPairCheck() {
     var dt = document.createElement('div'); dt.className = 'qc-detail';
     dt.textContent = r.verdict === 'clean' ? t[2] + '\u2019s voice not found \u2713'
       : r.verdict === 'faint' ? 'Faint trace of ' + t[2] + ' (' + Math.abs(r.ratioDb).toFixed(0) + ' dB below) \u2014 acceptable'
-      : t[2] + '\u2019s voice is in this file (' + Math.abs(r.ratioDb).toFixed(0) + ' dB below ' + t[1] + ') \u2014 re-record with wired earphones';
+      : t[2] + '\u2019s voice is in this file' + fromText(r) + ' (' + Math.abs(r.ratioDb).toFixed(0) + ' dB below ' + t[1] + ') \u2014 re-record with wired earphones';
     tx.appendChild(lb); tx.appendChild(dt); d.appendChild(ic); d.appendChild(tx); wrap.appendChild(d);
   });
   box.appendChild(wrap);
@@ -3168,9 +3354,10 @@ function renderPairCheck() {
 function sendBlockReason() {
   if (window.__TEST_GATE_OFF && !window.__TEST_GATE_FORCE_ON) return null;
   var me = myRole === 'host' ? 'Speaker 1' : 'Speaker 2', other = myRole === 'host' ? 'Speaker 2' : 'Speaker 1';
+  if (pairBusy) return 'Checking both files \u2014 a few seconds';
   if (pairBleed && pairBleed.spk1 && pairBleed.spk1.verdict === 'bleed') return 'Speaker 2\u2019s voice is in Speaker 1\u2019s file';
   if (pairBleed && pairBleed.spk2 && pairBleed.spk2.verdict === 'bleed') return 'Speaker 1\u2019s voice is in Speaker 2\u2019s file';
-  if (bleedResult && bleedResult.verdict === 'bleed' && bleedResult.ratioDb > PAIR_FAINT_DB) return other + '\u2019s voice is in your file';
+  if (bleedResult && bleedResult.verdict === 'bleed') return other + '\u2019s voice is in your file';
   if (peerSetup && peerSetup.qcBleed === 'bleed' && !pairBleed) return me + '\u2019s voice was found in ' + other + '\u2019s file';
   return null;
 }
@@ -3199,7 +3386,7 @@ function handoffWrite(record) {
       var tx = db.transaction(HANDOFF_STORE, 'readwrite');
       tx.objectStore(HANDOFF_STORE).put(record);
       tx.oncomplete = function() { db.close(); resolve(); };
-      tx.onerror = function() { db.close(); reject(tx.error || new Error('IndexedDB write fail')); };
+      tx.onabort = tx.onerror = function() { db.close(); reject(tx.error || new Error('This device has no free storage')); };
     });
   });
 }
@@ -3317,7 +3504,7 @@ function takeStart() {
   takeSeq = 0; takeFlushIdx = 0; takePersistOk = true; takeBytes = 0;
   var meta = {
     k: takeId + '|meta', take: takeId, meta: true, ts: Date.now(),
-    rate: SAMPLE_RATE, role: myRole, room: roomCode,
+    rate: recRate, role: myRole, room: roomCode,
     speaker: localStorage.getItem('vc_speakerName') || ''
   };
   takePurgeOld().catch(function(){}).then(function() {
@@ -3351,32 +3538,25 @@ function takeStopPersist() {
   return takeFlush();
 }
 
+function takeRange(id) { return IDBKeyRange.bound(id + '|', id + '|\uffff'); }
 function takeDiscard(id) {
   id = id || takeId;
   if (!id) return Promise.resolve();
-  return takeDb('readwrite', function(st) {
-    var req = st.openCursor();
-    req.onsuccess = function() {
-      var cur = req.result;
-      if (!cur) return;
-      if (cur.value && cur.value.take === id) cur.delete();
-      cur.continue();
-    };
-  }).catch(function(){});
+  return takeDb('readwrite', function(st) { st.delete(takeRange(id)); }).catch(function(){});
 }
 
+/* Old takes, and audio whose own entry is already gone (it cannot be recovered) */
 function takePurgeOld() {
   var cut = Date.now() - TAKE_MAX_AGE;
-  var dead = {};
   return takeDb('readwrite', function(st) {
-    var req = st.openCursor();
-    req.onsuccess = function() {
-      var cur = req.result;
-      if (!cur) return;
-      var v = cur.value;
-      if (v && v.meta && v.ts < cut) dead[v.take] = true;
-      if (v && dead[v.take]) cur.delete();
-      cur.continue();
+    st.getAllKeys().onsuccess = function(e) {
+      var ids = {};
+      e.target.result.forEach(function(k) { var p = String(k).split('|'); ids[p[0]] = ids[p[0]] || p[1] === 'meta'; });
+      Object.keys(ids).forEach(function(id) {
+        if (id === takeId) return;
+        if (!ids[id]) { st.delete(takeRange(id)); return; }
+        st.get(id + '|meta').onsuccess = function(ev) { var m = ev.target.result; if (m && m.ts < cut) st.delete(takeRange(id)); };
+      });
     };
   }).catch(function(){});
 }
@@ -3458,13 +3638,14 @@ function handleRecoverTake() {
   setStatus('Rebuilding the recording...', 'info');
   showScreen('processingScreen');
 
-  takeLoad(meta.take).then(function(bytes) {
+  takeLoad(meta.take).then(async function(bytes) {
     if (!bytes || !bytes.length) throw new Error('nothing stored');
     var rate = meta.rate || SAMPLE_RATE;
     /* The stored bytes ARE the WAV payload, so nothing is re-encoded and
        the file is identical to one that was never interrupted. */
     wavBlob = wavFromPcm24(bytes, rate);
     var samples = floatFromPcm24(bytes);
+    if (rate !== SAMPLE_RATE) { samples = await toProjectRate(samples, rate); rate = SAMPLE_RATE; wavBlob = await encodeWAV24Async(samples, rate); }
     recordedSamplesCache = samples;
     recordedChunks = [];
     takeId = meta.take;            // keep ownership so Re-record clears it
@@ -3576,9 +3757,8 @@ function handleReRecord() {
   recordedChunks = [];
   recordedSamplesCache = null;
   totalSamplesRecorded = 0;
-  playbackOffset = 0;
-  isPlaying = false;
   stopPlayback();
+  playbackOffset = 0;
 
   if (state === STATE.QUALITY_CHECK && conn && conn.open) {
     setState(STATE.CALL_ACTIVE);
@@ -3612,6 +3792,7 @@ function fullCleanup() {
   stopPlayback();
   stopHeartbeat();
   stopNetStats();
+  letSleep(); vol.cut = 0; applyVolume();
   if (localStream) { localStream.getTracks().forEach(function(t){t.stop()}); localStream = null; } stopCallTrack();
   remoteStream = null;
   destroyPeer();
@@ -3860,6 +4041,9 @@ function init() {
 }
 
 document.addEventListener('DOMContentLoaded', init);
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', onDeviceChange); onDeviceChange();
+}
 unlockAudioOnGesture();
 
 if ('serviceWorker' in navigator) {
@@ -3875,7 +4059,7 @@ if ('serviceWorker' in navigator) {
     if(!x) return;
     if(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     function resize(){c.width=window.innerWidth;c.height=window.innerHeight;}
-    resize(); window.addEventListener('resize',resize);
+    resize(); window.addEventListener('resize',function(){resize();draw();});
     var t=0;
     function draw(){
       x.clearRect(0,0,c.width,c.height);
@@ -3921,8 +4105,6 @@ if ('serviceWorker' in navigator) {
       }
       x.stroke();
       x.shadowBlur=0;
-      t+=0.016;
-      requestAnimationFrame(draw);
     }
     draw();
   })();

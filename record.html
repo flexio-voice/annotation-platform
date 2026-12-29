@@ -877,6 +877,15 @@
       .hero-icon, .setup-hero-icon, .call-avatar { animation: none; }
       .screen { animation: none; }
     }
+  
+    /* light on weak phones: no blur over a moving page, no glow repainted every frame */
+    .header, .status, .card { backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .header, .card { background-color: rgba(17, 24, 39, 0.92); }
+    .status-recording, .hero-icon, .setup-hero-icon, .call-avatar { animation: none; }
+    .level-bar { transition: none; box-shadow: none; }
+    .rec-indicator { animation: pulse 1.5s infinite; }
+    #volRow { display: flex; gap: 10px; align-items: center; justify-content: space-between; max-width: 560px; margin: 0 auto 12px; box-sizing: border-box; padding: 9px 12px; font-size: 13px; line-height: 1.45; border-radius: 10px; background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.4); position: relative; z-index: 1; }
+    #volRow button { flex: 0 0 auto; border: 0; border-radius: 8px; padding: 9px 12px; font: 600 13px inherit; background: #f59e0b; color: #111827; cursor: pointer; }
   </style>
 </head>
 <body>
@@ -1280,7 +1289,7 @@
   <script src="peerjs.min.js"></script>
 
 
-  <script src="record.js"></script>
-  <script src="guide.js?v=20261230"></script>
+  <script src="record.js?v=20261231"></script>
+  <script src="guide.js?v=20261231"></script>
 </body>
 </html>

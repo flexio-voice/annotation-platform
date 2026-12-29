@@ -8,6 +8,7 @@
    It only reads the app. If anything here fails, the app keeps working.
    ============================================================ */
 (function(){
+if(!Element.prototype.replaceChildren)Element.prototype.replaceChildren=function(){this.textContent='';this.append.apply(this,arguments)};   // older phones
 const REC=/record\.html/i.test(location.pathname)||!!document.getElementById('setupScreen');
 const q=s=>document.querySelector(s);
 const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
@@ -43,6 +44,7 @@ const W={
  file1:['Now choose the Speaker {k} file.','अब Speaker {k} की फ़ाइल चुनो।','ഇനി Speaker {k} ഫയൽ തിരഞ്ഞെടുക്കുക.','હવે Speaker {k} ની ફાઇલ પસંદ કરો.','ଏବେ Speaker {k} ର ଫାଇଲ୍ ବାଛନ୍ତୁ।'],
  leak:['The other person\'s voice is in this file, so it cannot be used. Record again with wired earphones, in separate rooms.','इस फ़ाइल में दूसरे की आवाज़ आ गई है, यह नहीं चलेगी। अलग कमरे में, तार वाले ईयरफ़ोन से दोबारा रिकॉर्ड करो।','ഈ ഫയലിൽ മറ്റേയാളുടെ ശബ്ദമുണ്ട്, ഉപയോഗിക്കാൻ പറ്റില്ല. വെവ്വേറെ മുറികളിൽ വയർ ഇയർഫോൺ വച്ച് വീണ്ടും റെക്കോർഡ് ചെയ്യുക.','આ ફાઇલમાં બીજાનો અવાજ છે, એટલે નહીં ચાલે. અલગ રૂમમાં, વાયરવાળા ઇયરફોનથી ફરી રેકોર્ડ કરો.','ଏହି ଫାଇଲରେ ଅନ୍ୟ ଜଣଙ୍କ ସ୍ୱର ଅଛି, ଏହା ଚଳିବ ନାହିଁ। ଅଲଗା ଘରେ, ତାର ଥିବା ଇୟରଫୋନରେ ପୁଣି ରେକର୍ଡ କରନ୍ତୁ।'],
  bad:['This file cannot be used. Read the red line and choose another file.','यह फ़ाइल नहीं चलेगी। लाल लाइन पढ़ो और दूसरी फ़ाइल चुनो।','ഈ ഫയൽ ഉപയോഗിക്കാൻ പറ്റില്ല. ചുവന്ന വരി വായിച്ച് മറ്റൊരു ഫയൽ എടുക്കുക.','આ ફાઇલ નહીં ચાલે. લાલ લાઇન વાંચો અને બીજી ફાઇલ પસંદ કરો.','ଏହି ଫାଇଲ୍ ଚଳିବ ନାହିଁ। ନାଲି ଧାଡ଼ି ପଢ଼ନ୍ତୁ ଏବଂ ଅନ୍ୟ ଫାଇଲ୍ ବାଛନ୍ତୁ।'],
+ fake:['This is a 16-bit recording saved as 24-bit. The client will reject it. Choose the original 24-bit file from the recorder.','यह 16-bit रिकॉर्डिंग है जिसे 24-bit बनाकर सेव किया गया है। क्लाइंट इसे रिजेक्ट करेगा। रिकॉर्डर की असली 24-bit फ़ाइल चुनो।','ഇത് 24-bit ആയി സേവ് ചെയ്ത 16-bit റെക്കോർഡിംഗ് ആണ്. ക്ലയന്റ് ഇത് നിരസിക്കും. റെക്കോർഡറിലെ യഥാർത്ഥ 24-bit ഫയൽ തിരഞ്ഞെടുക്കുക.','આ 16-bit રેકોર્ડિંગ છે જેને 24-bit બનાવીને સેવ કર્યું છે. ક્લાયન્ટ તેને રિજેક્ટ કરશે. રેકોર્ડરની અસલ 24-bit ફાઇલ પસંદ કરો.','ଏହା 16-bit ରେକର୍ଡିଂ, ଯାହାକୁ 24-bit କରି ସେଭ୍ କରାଯାଇଛି। କ୍ଲାଏଣ୍ଟ ଏହାକୁ ରିଜେକ୍ଟ କରିବେ। ରେକର୍ଡରର ଅସଲି 24-bit ଫାଇଲ୍ ବାଛନ୍ତୁ।'],
  fill:['Fill in: {x}','यह भरो: {x}','ഇത് പൂരിപ്പിക്കുക: {x}','આ ભરો: {x}','ଏହା ଭରନ୍ତୁ: {x}'],
  up:['Everything is filled in. Press Upload & Start Annotating.','सब भर गया। Upload & Start Annotating दबाओ।','എല്ലാം പൂരിപ്പിച്ചു. Upload & Start Annotating അമർത്തുക.','બધું ભરાઈ ગયું. Upload & Start Annotating દબાવો.','ସବୁ ଭରାଗଲା। Upload & Start Annotating ଦବାନ୍ତୁ।'],
  wait:['Uploading. Do not close this page.','अपलोड हो रहा है। यह पेज बंद मत करो।','അപ്‌ലോഡ് ചെയ്യുന്നു. ഈ പേജ് അടയ്ക്കരുത്.','અપલોડ થાય છે. આ પેજ બંધ ન કરો.','ଅପଲୋଡ୍ ହେଉଛି। ଏହି ପେଜ୍ ବନ୍ଦ କରନ୍ତୁ ନାହିଁ।'],
@@ -106,12 +108,12 @@ const css=`
 #gBar.small .g-pill{display:block;background:#1e3a8a;color:#fff;border:0;border-radius:20px;padding:9px 16px;font:600 13px system-ui;cursor:pointer;box-shadow:0 4px 14px rgba(15,23,42,.3)}
 body.g-on .content{padding-bottom:120px}body.g-on #toast{bottom:96px}
 .g-hit{outline:3px solid #f59e0b!important;outline-offset:3px;border-radius:8px}
-#gShade{position:fixed;inset:0;z-index:9990}#gHole{position:fixed;border-radius:10px;box-shadow:0 0 0 200vmax rgba(15,23,42,.6);outline:3px solid #60a5fa;pointer-events:none;transition:.2s}
+#gShade{position:fixed;top:0;right:0;bottom:0;left:0;z-index:9990}#gHole{position:fixed;border-radius:10px;box-shadow:0 0 0 200vmax rgba(15,23,42,.6);outline:3px solid #60a5fa;pointer-events:none;transition:.2s}
 .g-card{position:fixed;box-sizing:border-box;width:min(380px,calc(100vw - 24px));background:#fff;color:#0f172a;border-radius:12px;padding:16px;box-shadow:0 12px 40px rgba(0,0,0,.35);font:15px/1.5 system-ui,sans-serif}
 .g-card .g-row{display:flex;gap:8px;align-items:center;margin-top:14px}.g-card .g-row .sp{flex:1}
 .g-card button{font:600 14px system-ui;border-radius:8px;padding:9px 14px;cursor:pointer;border:1px solid #cbd5e1;background:#fff;color:#0f172a}.g-card button.p{background:#2563eb;border-color:#2563eb;color:#fff}
 .g-card .g-n{font-size:12px;color:#475569}
-#gModal{position:fixed;inset:0;z-index:9995;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:12px}
+#gModal{position:fixed;top:0;right:0;bottom:0;left:0;z-index:9995;background:rgba(15,23,42,.6);display:flex;align-items:center;justify-content:center;padding:12px}
 #gModal .g-card{position:static;width:min(480px,100%);max-height:calc(100vh - 24px);overflow:auto}#gModal h3{margin:0 0 10px;font-size:18px;color:#0f172a}#gModal p{margin:0;white-space:pre-line}
 #gList{position:fixed;z-index:70;top:54px;right:12px;width:min(380px,calc(100vw - 24px));max-height:70vh;overflow:auto;box-sizing:border-box;background:#fff;color:#0f172a;border:1px solid #e2e8f0;border-radius:12px;box-shadow:0 12px 36px rgba(0,0,0,.25);padding:12px;font:14px/1.45 system-ui,sans-serif}
 #gList h3{margin:0 0 6px;font-size:14px;color:#0f172a}.g-item{border-top:1px solid #e2e8f0;padding:10px 2px}.g-item b{display:block}.g-item p{margin:2px 0 0;white-space:pre-line}.g-item.new{background:#eff6ff;margin:0 -12px;padding:10px 14px}
@@ -147,11 +149,13 @@ function nextStep(){
     return{k:'start',b:'open',f:()=>navTo('upload')}}
   if(pg==='upload'){
     if(busyJob&&!autoRun)return{k:'wait'};
+    if([0,1].some(k=>spk[k]&&spk[k].depth&&!spk[k].depth.ok&&!spk[k].depth.ours))return{k:'fake',b:'show',f:()=>hit(q('#report'))};
     if(q('#bleedRep .bad'))return{k:'leak',b:'show',f:()=>hit(q('#bleedRep'))};
     if([0,1].some(k=>!spk[k]&&q('#rep'+k+' .bad')))return{k:'bad',b:'show',f:()=>hit(q('#report'))};
     if(!spk[0]&&!spk[1])return{k:soloMode?'file1':'files',p:{k:1},b:'show',f:()=>hit(q('#f0'))};
     if(!spk[0]||!spk[1]){const k=spk[0]?1:0;return{k:'file1',p:{k:k+1},b:'show',f:()=>hit(q('#f'+k))}}
     const m=missingDetails();if(m.length)return{k:'fill',p:{x:m[0].name},b:'show',f:()=>showField(m[0])};
+    if(q('#emptyRep'))return{k:'empty',txt:issueText('empty_p',q('#emptyRep').issue.p)+' '+issueText('empty_f'),b:'show',f:()=>hit(q('#emptyRep'))};
     return{k:'up',b:'show',f:()=>hit(q('#uploadDriveBtn'),1)}}
   if(pg==='annotate')return annotateStep();
   return null}
@@ -195,7 +199,7 @@ function paintBar(){
   bar.step=s;if(key===bar.key)return;bar.key=key;
   bar.el.style.display=s?'flex':'none';bar.el.classList.toggle('small',small);document.body.classList.toggle('g-on',!!s);
   bar.el.replaceChildren();if(!s)return;
-  const main=mk('div',{className:'g-main'},mk('span',{className:'g-top',textContent:'👉 '+t('next')+(s.count?' · '+s.count:'')}),mk('span',{className:'g-txt',textContent:t(s.k,s.p)}));
+  const main=mk('div',{className:'g-main'},mk('span',{className:'g-top',textContent:'👉 '+t('next')+(s.count?' · '+s.count:'')}),mk('span',{className:'g-txt',textContent:s.txt||t(s.k,s.p)}));
   if(s.pct!==undefined){const i=mk('i');i.style.width=Math.round(s.pct*100)+'%';main.append(mk('div',{className:'g-pct'},i))}
   bar.el.append(main);
   if(s.b)bar.el.append(mk('button',{type:'button',className:'g-go',textContent:t(s.b),onclick:()=>{const f=bar.step&&bar.step.f;if(f)f()}}));
