@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Audio Annotation Platform</title>
-<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script async src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <style>
 :root{--p:#2563eb;--p2:#1d4ed8;--g:#059669;--r:#dc2626;--y:#d97706;--bg:#f1f5f9;--card:#fff;--border:#e2e8f0;--t1:#0f172a;--t2:#475569;--t3:#94a3b8;--rad:12px;--shadow:0 1px 3px rgba(0,0,0,.08)}
 *{box-sizing:border-box;margin:0}
@@ -188,6 +188,56 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),
   .cut-row .cut-check{order:5;flex-basis:100%;padding-left:2px}
   #syncCard div[style*="width:180px"]{width:auto!important;flex:1 1 80px;min-width:0}
 }
+
+/* ---- LAYOUT THAT FITS EVERY SCREEN ---- */
+.content{max-width:none;padding:20px 24px 84px}
+.content>.page{max-width:1500px;margin:0 auto}
+input[type=checkbox],input[type=radio]{width:16px;height:16px;min-height:0;margin:0;padding:0;flex:0 0 auto}
+.page-head{display:flex;justify-content:space-between;align-items:center;gap:8px 12px;flex-wrap:wrap;margin-bottom:12px}
+.page-head h2{min-width:0;overflow-wrap:anywhere}
+.head-btns{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.ann-head{position:sticky;top:49px;z-index:30;background:var(--bg);padding:10px 0;margin-top:-10px}
+#leftInfo{background:none;border:0;color:var(--r);font:13px inherit;text-decoration:underline;cursor:pointer;padding:4px}
+#confirms{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 20px}
+#confirms label{cursor:pointer;line-height:1.4}
+#editors{display:grid;grid-template-columns:minmax(0,1fr);gap:0 14px}
+@media(min-width:1200px){#editors{grid-template-columns:repeat(2,minmax(0,1fr))}#editors>.card:has(#splitOk){grid-column:1/-1}textarea.transcript{min-height:110px}}
+.acts{display:grid;grid-template-columns:92px 98px 82px;gap:6px}
+.acts .btn{width:100%;padding:7px 6px}
+#convTable td{vertical-align:middle}
+#convTable td:nth-child(5){overflow-wrap:anywhere}
+.steps .step-item::before{position:relative;z-index:1}
+.step-item.active+.step-item::after{background:var(--border)}
+.skel i{display:block;height:14px;border-radius:6px;background:linear-gradient(90deg,#eef2f7 25%,#e2e8f0 50%,#eef2f7 75%);background-size:200% 100%;animation:sk 1.2s linear infinite}
+.stat.skel i{height:44px}
+@keyframes sk{to{background-position:-200% 0}}
+#refreshConvs.spin{opacity:.65}
+.page{content-visibility:visible}
+[inert]{opacity:.6}#uploadActions[inert]{opacity:1}
+#toast{position:fixed;left:50%;bottom:20px;transform:translate(-50%,30px);max-width:min(560px,calc(100vw - 32px));background:#0f172a;color:#fff;padding:11px 16px;border-radius:10px;font-size:14px;line-height:1.4;opacity:0;pointer-events:none;transition:.2s;z-index:10000;box-shadow:0 8px 24px rgba(0,0,0,.25);border-left:4px solid var(--p)}
+#toast.show{opacity:1;transform:translate(-50%,0)}#toast.warn{border-left-color:#f59e0b;color:#fff}#toast.ok{border-left-color:#10b981;color:#fff}
+@media(max-width:900px){.content{padding:12px 12px 84px}}
+@media(max-width:760px){
+  /* tables become cards */
+  #convTable thead,#recentTable thead{display:none}
+  #convTable,#convTable tbody,#recentTable,#recentTable tbody{display:block;width:100%}
+  #convTable tr,#recentTable tr{display:block;border:1px solid var(--border);border-radius:10px;padding:8px 12px;margin-bottom:10px}
+  #convTable td,#recentTable td{display:flex;justify-content:space-between;gap:12px;border:0;padding:4px 0;text-align:right;font-size:13px;overflow-wrap:anywhere}
+  #convTable td::before,#recentTable td::before{content:attr(data-label);color:var(--t2);font-size:12px;text-align:left;flex:0 0 auto}
+  #convTable td:last-child{display:block;padding-top:8px;text-align:left}#convTable td:last-child::before{display:none}
+  #convTable td:first-child,#recentTable td:first-child{font-size:15px}
+  .acts{display:flex}.acts span{flex:1 1 0}.acts span:empty{display:none}
+  .skel td::before{display:none!important}.skel td{display:block!important}
+}
+@media(max-width:600px){
+  .ann-head{position:static;margin-top:0;padding:0}
+  .head-btns{width:100%}.head-btns .btn,.head-btns select{flex:1 1 calc(50% - 4px);width:auto!important}
+  #leftInfo{flex-basis:100%;text-align:left}
+  .topbar .role-badge{display:none}.topbar .user-info{flex-shrink:1;min-width:0}
+  .chips button{padding:8px 12px;font-size:13px}.tags button{padding:7px 9px;font-size:12px}.seg-bar button{padding:7px 12px;font-size:12px}
+  .stats-grid{grid-template-columns:repeat(2,1fr)}
+  #helpToggle{width:38px;height:38px;font-size:17px;bottom:12px;right:12px}
+}
 </style></head><body>
 
 <!-- ========== LOGIN ========== -->
@@ -282,9 +332,9 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),
 
 <!-- ===== CONVERSATIONS ===== -->
 <div id="pg-conversations" class="page" style="display:none">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
+  <div class="page-head">
     <h2>My Work</h2>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <div class="head-btns">
       <select id="filterLang" style="width:140px"><option value="">All Languages</option></select>
       <select id="filterStatus" style="width:140px"><option value="">All Status</option>
         <option>Uploaded</option><option>In Progress</option><option>Submitted</option><option>Under Review</option><option>Approved</option><option>Rework</option></select>
@@ -379,9 +429,10 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),
 
 <!-- ===== ANNOTATE ===== -->
 <div id="pg-annotate" class="page" style="display:none">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+  <div class="page-head ann-head">
     <h2 id="annotateTitle">Annotate</h2>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <div class="head-btns">
+      <button type="button" id="leftInfo" style="display:none"></button>
       <button class="btn" id="saveAnnotation">Save Draft</button>
       <button class="btn" id="previewDataBtn" style="background:#6366f1;color:#fff">Preview Client Data</button>
       <button class="btn btn-g" id="submitAnnotation" disabled>Submit for Review</button>
@@ -415,7 +466,7 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),
       <li><b>Check</b> — Tick all boxes in the Quality Checklist at the bottom</li>
       <li><b>Submit</b> — When all checks pass, click "Submit for Review"</li>
     </ul>
-    <button onclick="this.parentElement.style.display='none'" style="background:none;border:none;color:#1e40af;cursor:pointer;font-size:12px;text-decoration:underline;padding:0;margin-top:4px">Got it, hide this</button>
+    <button onclick="this.parentElement.style.display='none';try{localStorage.setItem('aap_guideOff','1')}catch(e){}" style="background:none;border:none;color:#1e40af;cursor:pointer;font-size:12px;text-decoration:underline;padding:0;margin-top:4px">Got it, hide this</button>
   </div>
 
   <!-- Waveform -->
@@ -630,5 +681,5 @@ input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),
 
 <audio id="au"></audio>
 <script src="config.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=20261229"></script>
 </body></html>

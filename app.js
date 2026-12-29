@@ -35,6 +35,41 @@ async function api(body,tries=4){
     if(j.ok)return j;if(!j.retry||i>=tries-1)throw Error(j.error||'Server error');
     await sleep(Math.min(8000,1000*2**i)*(.5+Math.random()))}}
 
+/* ====== SMALL HELPERS: notices, busy guard, cached pages ====== */
+function toast(text,cls){
+  let t=$('#toast');if(!t){t=document.createElement('div');t.id='toast';t.setAttribute('role','status');document.body.append(t)}
+  t.textContent=text;t.className='show '+(cls||'');clearTimeout(toast.t);toast.t=setTimeout(()=>{t.className=''},6000)}
+/* While an upload or a save runs, the page's audio, text and ID belong to that
+   conversation. Opening another one then used to mix the two. */
+let busyJob='';
+function busyBlock(){if(!busyJob)return false;toast(busyJob+' Please wait until it finishes.','warn');return true}
+addEventListener('beforeunload',e=>{if(busyJob){e.preventDefault();e.returnValue=''}});
+/* An unexpected error must not look like a dead page */
+function onCrash(m){m=String(m||'');
+  if(/ResizeObserver|Script error|AbortError|interrupted by|play\(\)|NotAllowedError/i.test(m))return;
+  console.error('[app]',m);try{if(currentConvId&&segs.length)saveLocal()}catch(e){}
+  if(Date.now()-(onCrash.t||0)>15000){onCrash.t=Date.now();toast('Something went wrong, but your typing is saved in this browser. If the page misbehaves, refresh it.','warn')}}
+addEventListener('error',e=>{if(e.message)onCrash(e.message)});
+addEventListener('unhandledrejection',e=>onCrash(e.reason&&(e.reason.name+' '+e.reason.message)||e.reason));
+/* Pages show what they had last time at once, then refresh from the server.
+   Only the newest request of a page may draw, so late answers cannot. */
+const pageData={},pageTurn={};
+async function showCached(page,key,body,draw,wait,fail){
+  const turn=pageTurn[page]=(pageTurn[page]||0)+1,hit=pageData[key];
+  if(hit)draw(hit.r);else wait();
+  try{const r=await api(body),j=JSON.stringify(r);
+    const same=pageData[key]&&pageData[key].j===j;pageData[key]={r,j};
+    if(turn===pageTurn[page]&&!(hit&&same))draw(r)}
+  catch(e){if(turn!==pageTurn[page])return;if(hit)toast('Could not refresh: '+e.message,'warn');else fail(e)}}
+/* keep the lists right after a save, without waiting for the server */
+function patchList(convId,ch){for(const k in pageData){const L=pageData[k].r.conversations;if(!L)continue;
+  const c=L.find(x=>x.convId===convId);if(c){Object.assign(c,ch);pageData[k].j=''}}}
+const skeleton=(n,cols)=>Array.from({length:n},()=>`<tr class="skel">${'<td><i></i></td>'.repeat(cols)}</tr>`).join('');
+/* on phones each table row becomes a card; the cell needs its column name */
+function labelCells(table){const h=[...table.querySelectorAll('thead th')].map(x=>x.textContent);
+  table.querySelectorAll('tbody tr').forEach(tr=>[...tr.children].forEach((td,i)=>{td.dataset.label=h[i]||''}))}
+const breathe=()=>new Promise(r=>setTimeout(r,0));
+
 /* ====== LOGIN ====== */
 let selectedLoginLang='';
 
@@ -125,7 +160,13 @@ $('#adminLoginBtn').onclick=async()=>{
 $('#adminLoginCode').onkeydown=e=>{if(e.key==='Enter')$('#adminLoginBtn').click()};
 
 // Logout
-$('#logoutBtn').onclick=()=>{currentUser=null;userLanguage='';selectedLoginLang='';localStorage.removeItem('aap_userId');localStorage.removeItem('aap_userLang');localStorage.removeItem('aap_adminCode');$('#app').style.display='none';$('#loginPage').style.display='flex';$('#langSelectText').textContent='Choose your language...';$('#langSelectBtn').classList.remove('has-val')};
+$('#logoutBtn').onclick=()=>{if(busyBlock())return;
+  /* the next person on this computer must start clean */
+  if(currentConvId&&segs.length)saveLocal();
+  openSeq++;upOpen=false;resetAudio();spk=[null,null];currentConvId=null;srv={id:null,sig:null,status:''};idNote=null;longUndo=null;
+  for(const k in pageData)delete pageData[k];for(const k in pageTurn)pageTurn[k]++;
+  try{sessionStorage.removeItem('aap_lastConv')}catch(e){}$('#navAnnotate').style.display='none';$('#dataViewer').style.display='none';
+  currentUser=null;userLanguage='';selectedLoginLang='';localStorage.removeItem('aap_userId');localStorage.removeItem('aap_userLang');localStorage.removeItem('aap_adminCode');$('#app').style.display='none';$('#loginPage').style.display='flex';$('#langSelectText').textContent='Choose your language...';$('#langSelectBtn').classList.remove('has-val')};
 
 // Auto-login
 (async()=>{const uid=localStorage.getItem('aap_userId');if(uid&&API_URL){
@@ -156,7 +197,9 @@ function showApp(){
   const sel=$('#filterLang');sel.innerHTML='<option value="">All Languages</option>';
   if(isAdmin){Object.keys(LANGS).forEach(l=>sel.append(el('option',{value:l,textContent:l})))}
   else{sel.innerHTML=`<option value="${userLanguage}">${userLanguage}</option>`;sel.disabled=true}
-  loadDashboard();navTo('dashboard');
+  navTo('dashboard');
+  /* fetch My Work in the background so it opens at once */
+  setTimeout(()=>{if(!currentUser)return;const q=convQuery();if(!pageData[q.key])api(q.body).then(r=>{if(!pageData[q.key]&&currentUser&&q.body.userId===currentUser.userId)pageData[q.key]={r,j:JSON.stringify(r)}}).catch(()=>{})},400);
 }
 
 /* ====== RESPONSIVE SIDEBAR ====== */
@@ -175,13 +218,17 @@ document.addEventListener('click',e=>{
 
 /* ====== NAVIGATION ====== */
 function navTo(page){
+  const was=[...$$('.page')].find(p=>p.style.display!=='none');
   $$('.page').forEach(p=>p.style.display='none');
   const pg=$('#pg-'+page);if(pg)pg.style.display='';
   $$('.sidebar button').forEach(b=>b.classList.toggle('on',b.dataset.page===page));
   if(window.innerWidth<=900)$('#sidebar').classList.remove('open');
   if(page==='dashboard')loadDashboard();
   if(page==='conversations')loadConversations();
-  if(page==='upload')initUpload();
+  if(page==='upload'){
+    /* files and details already filled in stay there when you look at another page */
+    const started=upOpen&&(spk[0]||spk[1]);
+    if(!busyJob&&(!started||(was&&was.id==='pg-upload'&&confirm('Clear the loaded files and start over?'))))initUpload()}
   if(page==='rules')initRules();
   if(page==='users')loadUsers();
   if(page==='export')initExport();
@@ -190,6 +237,7 @@ $$('.sidebar button[data-page]').forEach(b=>b.onclick=()=>{
   /* "Upload New" clears the working state, so coming back to Annotate must
      reopen the conversation (audio from this browser + saved typing),
      not show the old screen with nothing behind it. */
+  if(b.dataset.page==='annotate'&&busyJob&&!currentConvId){busyBlock();return}
   if(b.dataset.page==='annotate'&&(!currentConvId||!spk[0])){
     let last=null;try{last=sessionStorage.getItem('aap_lastConv')}catch(e){}
     if(last){openAnnotation(last);return}
@@ -197,9 +245,12 @@ $$('.sidebar button[data-page]').forEach(b=>b.onclick=()=>{
   navTo(b.dataset.page)});
 
 /* ====== DASHBOARD ====== */
-async function loadDashboard(){
-  try{
-    const r=await api({action:'dashboard',userId:currentUser.userId,language:userLanguage});
+function loadDashboard(){
+  const body={action:'dashboard',userId:currentUser.userId,language:userLanguage};
+  return showCached('dashboard',JSON.stringify(body),body,drawDashboard,
+    ()=>{$('#topStats').innerHTML='<div class="stat skel"><i></i></div>'.repeat(4);$('#langEmpty').style.display='none'},
+    e=>{$('#topStats').innerHTML=`<div class="bad">${esc(e.message)}</div>`})}
+function drawDashboard(r){
     const stats=r.stats||{};
     // Filter by user's language if not admin
     const langs=Object.keys(stats).filter(l=>!userLanguage||l===userLanguage);
@@ -222,62 +273,71 @@ async function loadDashboard(){
       recent.forEach(c=>{
         const tr=el('tr');tr.innerHTML=`<td>${esc(c.convId)}</td><td>${esc(c.language)}</td><td><span class="badge ${STATUS_CLASSES[c.status]||''}">${esc(c.status)}</span></td><td>${esc(c.annotatorId)}</td><td>${c.uploadDate?new Date(c.uploadDate).toLocaleDateString():''}</td>`;
         tb.append(tr)});
-    }else{$('#recentCard').style.display='none'}
-  }catch(e){$('#topStats').innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
+      labelCells($('#recentTable'));
+    }else{$('#recentCard').style.display='none'}}
 function esc(s){const d=document.createElement('div');d.textContent=s||'';return d.innerHTML}
 
 /* ====== CONVERSATIONS LIST ====== */
+function convQuery(){const body={action:'myConversations',userId:currentUser.userId,language:userLanguage||$('#filterLang').value,status:$('#filterStatus').value};
+  return{body,key:JSON.stringify(body)}}
 async function loadConversations(){
-  try{
-    const langFilter=userLanguage||$('#filterLang').value;
-    const r=await api({action:'myConversations',userId:currentUser.userId,language:langFilter,status:$('#filterStatus').value});
-    const tb=$('#convTable tbody');tb.innerHTML='';$('#convEmpty').style.display=r.conversations.length?'none':'';
+  const q=convQuery(),btn=$('#refreshConvs');btn.classList.add('spin');
+  await showCached('conversations',q.key,q.body,drawConversations,
+    ()=>{$('#convEmpty').style.display='none';$('#convTable tbody').innerHTML=skeleton(5,8)},
+    e=>{$('#convTable tbody').innerHTML='';$('#convEmpty').textContent=e.message;$('#convEmpty').style.display=''});
+  btn.classList.remove('spin')}
+function drawConversations(r){
+    const tb=$('#convTable tbody');tb.innerHTML='';$('#convEmpty').style.display=r.conversations.length?'none':'';$('#convEmpty').textContent=$('#filterStatus').value?'No conversations with this status.':'No conversations found. Upload your first audio.';
     r.conversations.forEach(c=>{
       const tr=el('tr');
       tr.innerHTML=`<td><b>${esc(c.convId)}</b></td><td>${esc(c.language)}</td><td>${esc(c.topic)}</td><td><span class="badge ${STATUS_CLASSES[c.status]||''}">${esc(c.status)}</span></td><td>${esc(c.annotatorId)}</td><td>${c.duration?T(c.duration):'-'}</td><td>${c.segCount||'-'}</td><td></td>`;
-      const td=tr.lastChild;
+      const cell=tr.lastChild,slots=[0,1,2].map(()=>el('span'));   // same three places on every row
+      const td=el('div',{className:'acts'},...slots);cell.append(td);
       if(['Uploaded','In Progress','Rework'].includes(c.status)&&(currentUser.role==='admin'||c.annotatorId===currentUser.userId)){
         const btn=el('button',{className:'btn',textContent:'Annotate'});
-        btn.onclick=()=>openAnnotation(c.convId);td.append(btn)}
+        btn.onclick=()=>openAnnotation(c.convId);slots[0].append(btn)}
       if(['Submitted','Under Review'].includes(c.status)&&(currentUser.role==='admin'||currentUser.role==='reviewer')){
         const btn=el('button',{className:'btn',textContent:'Review'});
-        btn.onclick=()=>openReview(c.convId);td.append(btn)}
+        btn.onclick=()=>openReview(c.convId);slots[0].append(btn)}
       if(c.status==='Approved'){
         const btn=el('button',{className:'btn',textContent:'View'});
-        btn.onclick=()=>openAnnotation(c.convId);td.append(btn)}
+        btn.onclick=()=>openAnnotation(c.convId);slots[0].append(btn)}
       // View Data button — always show if segments exist
       if(c.segCount>0){
         const vbtn=el('button',{className:'btn',textContent:'View Data'});
-        vbtn.style.cssText='background:#6366f1;color:#fff;margin-left:6px';
-        vbtn.onclick=()=>openDataViewer(c.convId,c.language,c.status);td.append(vbtn)}
+        vbtn.style.cssText='background:#6366f1;color:#fff';
+        vbtn.onclick=()=>openDataViewer(c.convId,c.language,c.status);slots[1].append(vbtn)}
       if(currentUser.role==='admin'||c.annotatorId===currentUser.userId){
         const dbtn=el('button',{className:'btn btn-danger',textContent:'Delete'});
-        dbtn.style.cssText='background:#e74c3c;margin-left:6px';
+        dbtn.style.cssText='background:#e74c3c;color:#fff';
         dbtn.onclick=async()=>{if(!confirm('Are you sure you want to delete "'+c.convId+'"? Drive files will also be deleted.')){return}
-          try{await api({action:'deleteConversation',userId:currentUser.userId,convId:c.convId});loadConversations()}catch(e){alert(e.message)}};
-        td.append(dbtn)}
+          dbtn.disabled=true;dbtn.textContent='Deleting';
+          try{await api({action:'deleteConversation',userId:currentUser.userId,convId:c.convId});
+            for(const k in pageData){const L=pageData[k].r.conversations;if(L){pageData[k].r.conversations=L.filter(x=>x.convId!==c.convId);pageData[k].j=''}}
+            loadConversations()}catch(e){alert(e.message);dbtn.disabled=false;dbtn.textContent='Delete'}};
+        slots[2].append(dbtn)}
       /* work typed in this browser that the server does not have */
       if(['Uploaded','In Progress','Rework'].includes(c.status)&&c.annotatorId===currentUser.userId){
         const d=restoreLocal(c.convId),n=d?filledSegs(d.segs):0;
-        if(n&&!(d.saved&&c.segCount>0))td.append(el('div',{className:'warn unsaved',style:'font-size:12px;margin-top:4px;white-space:normal',
+        if(n&&!(d.saved&&c.segCount>0))cell.append(el('div',{className:'warn unsaved',style:'font-size:12px;margin-top:4px;white-space:normal',
           textContent:`⚠ ${n} of ${d.segs.length} segments are only on this computer. Open Annotate and press Save Draft.`}))}
       tb.append(tr)});
-  }catch(e){$('#convEmpty').textContent=e.message;$('#convEmpty').style.display=''}}
+  labelCells($('#convTable'))}
 $('#refreshConvs').onclick=loadConversations;
 $('#filterLang').onchange=$('#filterStatus').onchange=loadConversations;
 
 /* ====== LIVE DATA VIEWER ====== */
 let _viewerData=null;
 async function openDataViewer(convId,language,status){
-  const viewer=$('#dataViewer');viewer.style.display='';
+  const viewer=$('#dataViewer'),turn=pageTurn.viewer=(pageTurn.viewer||0)+1;viewer.style.display='';
   $('#dataViewerTitle').textContent='Stored Data: '+convId;
   $('#dataViewerSummary').innerHTML='<span style="color:var(--t3)">Loading data from server...</span>';
   $('#dataViewerTable').innerHTML='';
   viewer.scrollIntoView({behavior:'smooth'});
 
   try{
-    const r=await api({action:'getAnnotation',userId:currentUser.userId,convId});
-    const c=await api({action:'getConversation',userId:currentUser.userId,convId});
+    const [r,c]=await Promise.all(['getAnnotation','getConversation'].map(a=>api({action:a,userId:currentUser.userId,convId})));
+    if(turn!==pageTurn.viewer)return;
     const ann=r.annotation;
     const conv=c.conversation;
     const speakers=c.speakers||[];
@@ -346,13 +406,14 @@ async function openDataViewer(convId,language,status){
 
     // Store for download
     _viewerData={convId,csvRows};
-  }catch(e){
+  }catch(e){if(turn!==pageTurn.viewer)return;
     $('#dataViewerSummary').innerHTML=`<div style="color:#dc2626">Error loading data: ${esc(e.message)}</div>`;
     _viewerData=null}
 }
 
 $('#dataViewerDownload').onclick=()=>{
   if(!_viewerData)return;
+  if(!window.XLSX){alert('The Excel tool is still loading. Try again in a few seconds.');return}
   const wb=XLSX.utils.book_new();
   const ws=XLSX.utils.aoa_to_sheet(_viewerData.csvRows);
   // Auto column widths
@@ -606,8 +667,9 @@ function levels(x){const h=Math.round(FR*rules.rate),n=Math.floor(x.length/h),db
   const floor=pct(db,.1),loud=pct(db,.95);return{db,pk,clip,floor,loud,thr:floor+.3*(loud-floor)}}
 
 /* ====== UPLOAD PAGE ====== */
+let upOpen=false,openSeq=0;   // upOpen: the shared audio state belongs to the Upload page
 function initUpload(){
-  resetAudio();uploadedFileIds={};currentConvId=null;
+  openSeq++;upOpen=true;resetAudio();uploadedFileIds={};currentConvId=null;
   /* nothing from the previous conversation may reach this upload: a leftover
      Speaker 2 used to count as "both files loaded" */
   spk=[null,null];preUploadedSpk2={fileId:'',convId:''};$('#f0').value='';$('#f1').value='';
@@ -664,14 +726,15 @@ async function loadAudio(k,file){
   const r=el('div',{id});r.append(el('b',{textContent:`Speaker ${k+1}: ${file.name}`}));box.append(r);
   const line=(t,c)=>r.append(el('div',{className:c,style:'font-size:13px;margin:2px 0',textContent:t}));
   if(!/\.wav$/i.test(file.name)){line('✗ Only .wav files are accepted. This file is: '+file.name.split('.').pop(),'bad');return}
-  try{const w=await readWav(file),err=formatErrors(w);
+  const seq=openSeq,turn=pageTurn['f'+k]=(pageTurn['f'+k]||0)+1,stale=()=>seq!==openSeq||turn!==pageTurn['f'+k];
+  try{const w=await readWav(file),err=formatErrors(w);if(stale())return;
     if(err.length){err.forEach(e=>line('✗ '+e,'bad'));line('File rejected. Record again in correct format.','bad');return}
-    w.x=toFloat(w);w.lv=levels(w.x);spk[k]=w;
+    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();if(stale())return;spk[k]=w;
     line(`✓ ${w.rate} Hz / ${w.bits}-bit / ${T(w.n/w.rate)}`,'ok');
     if(w.lv.clip>50)line('⚠ Audio is clipping — check microphone level','warn');
     if(w.lv.floor>-35||w.lv.loud-w.lv.floor<15)line('⚠ High background noise detected','warn');
     if(w.rate>=44100&&highBand(w.x,w.rate)<-70)line('⚠ Looks upsampled — record natively at 48kHz','warn');
-  }catch(e){line('✗ '+e.message,'bad')}
+  }catch(e){if(stale())return;line('✗ '+e.message,'bad')}
   if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
   if(spk[0]&&spk[1])onBothLoaded()}
 $('#f0').onchange=e=>loadAudio(0,e.target.files[0]);
@@ -778,7 +841,7 @@ function resetAudio(){segs=[];total=0;au.pause();au.removeAttribute('src');Objec
 const BLEED_DB=8, BLEED_FAINT=-30, BLEED_FR=0.04;   // other voice within 30 dB of own = re-record; 30-40 dB below = listen
 function bleedEnv(x,rate){const h=Math.round(rate*BLEED_FR),n=Math.floor(x.length/h),o=new Float32Array(n);
   for(let i=0;i<n;i++){let e=0;for(let k=i*h;k<(i+1)*h;k++)e+=x[k]*x[k];o[i]=Math.sqrt(e/h)}return o}
-function pctOf(arr,p){if(!arr.length)return 0;const a=Array.from(arr).sort((x,y)=>x-y);return a[Math.min(a.length-1,Math.max(0,Math.floor(a.length*p)))]}
+function pctOf(arr,p){if(!arr.length)return 0;const a=Float64Array.from(arr).sort();return a[Math.min(a.length-1,Math.max(0,Math.floor(a.length*p)))]}
 function bleedAt(loc,rem,shift){
   const L=[],R=[];for(let i=0;i<loc.length;i++){const j=i+shift;if(j>=0&&j<rem.length){L.push(loc[i]);R.push(rem[j])}}
   if(L.length<300)return null;
@@ -790,7 +853,7 @@ function bleedAt(loc,rem,shift){
 function measureBleed(k){
   const o=1-k;if(!spk[k]||!spk[o]||spk[o].silent||spk[k].silent)return null;
   const rate=rules.rate,h=Math.round(rate*BLEED_FR);
-  const loc=bleedEnv(spk[k].x,spk[k].rate||rate),rem=bleedEnv(spk[o].x,spk[o].rate||rate);
+  const env=w=>w.env||(w.env=bleedEnv(w.x,w.rate||rate)),loc=env(spk[k]),rem=env(spk[o]);
   const d=Math.round((pad[k]-pad[o])/h);let best=null;
   for(let lag=0;lag<=Math.round(0.6/BLEED_FR);lag++){const r=bleedAt(loc,rem,d-lag);if(r&&(!best||r.db>best.db))best={...r,lagMs:lag*BLEED_FR*1000}}
   return best}
@@ -824,11 +887,12 @@ function onBothLoaded(){
     $('#syncMsg').className='ok';
     $('#syncMsg').textContent='✓ Speaker 2 starts '+d.toFixed(3)+' seconds '+(d>0?'later':'earlier')+'. Auto-aligned. If it sounds wrong, adjust manually.';
   }
-  $('#offset').value=d===null?0:(d||0).toFixed(3);applyOffset();
-  showBleed($('#report'));
+  $('#offset').value=d===null?0:(d||0).toFixed(3);applyOffset();   // also shows the bleed result
   updateUploadSteps(2);}
 
+let waveVer=0;
 function applyOffset(keep){
+  waveVer++;
   const d=Math.round((+$('#offset').value||0)*rules.rate);pad=d>0?[0,d]:[-d,0];
   total=Math.max(spk[0].n+pad[0],spk[1].n+pad[1])/rules.rate;
   const h=Math.round(FR*rules.rate),n=Math.floor(total/FR);quiet=new Uint8Array(n);
@@ -928,7 +992,10 @@ $('#uploadDriveBtn').onclick=async()=>{
   const leak=bleedReport().filter(x=>x.cls==='bad');
   if(leak.length){$('#uploadMsg').className='bad';
     $('#uploadMsg').textContent='⛔ Upload blocked — cross-channel bleed: '+leak.map(x=>'Speaker '+(x.k+1)+' file has Speaker '+(2-x.k)+"'s voice").join('; ')+'. Record this conversation again with wired earphones.';return}
+  if(busyBlock())return;
   updateUploadSteps(3);
+  const unlock=()=>{busyJob='';$$('#pg-upload .card').forEach(x=>{x.inert=false})};
+  busyJob=`"${c.id}" is uploading.`;$$('#pg-upload .card').forEach(x=>{x.inert=true});
   $('#uploadDriveBtn').disabled=true;$('#uploadProg').style.display='';$('#uploadMsg').className='';
   try{
     $('#uploadMsg').textContent='Checking the Conversation ID...';
@@ -937,7 +1004,7 @@ $('#uploadDriveBtn').onclick=async()=>{
       if(dup.annotatorId===currentUser.userId&&await cachedAudioMatches(dup.convId)===true){
         if(confirm(`You already uploaded this same recording as "${dup.convId}".\n\nOK = open it and continue\nCancel = upload it again as a separate conversation`)){
           updateUploadSteps(2);$('#uploadDriveBtn').disabled=false;$('#uploadProg').style.display='none';$('#uploadMsg').textContent='';
-          spk=[null,null];openAnnotation(dup.convId);return}
+          unlock();upOpen=false;spk=[null,null];openAnnotation(dup.convId);return}
         again=true}
       c.id=await freeId(dup.convId);
       note=`"${dup.convId}" already exists (${dup.annotatorId||'?'}, ${dup.status||'?'}). It was not changed. This recording is saved separately as "${c.id}".`}
@@ -965,12 +1032,19 @@ $('#uploadDriveBtn').onclick=async()=>{
     $('#uploadMsg').className='ok';$('#uploadMsg').textContent='✓ Upload complete! '+(note?note+' ':'')+'Opening annotation page...';
     // Show annotate nav
     $('#navAnnotate').style.display='';
-    {const id=c.id;setTimeout(()=>openAnnotation(id),note?3500:1500)}
-  }catch(e){$('#uploadMsg').className='bad';$('#uploadMsg').textContent='✗ '+e.message}
-  $('#uploadDriveBtn').disabled=false};
+    {const id=c.id,mine=openSeq;unlock();upOpen=false;
+      setTimeout(()=>{   // only if they are still here
+        if(mine===openSeq&&$('#pg-upload').style.display!=='none')openAnnotation(id);
+        else if(mine===openSeq)toast(`"${id}" is uploaded. Click Annotate to start.`,'ok')},note?3500:1000);
+      try{sessionStorage.setItem('aap_lastConv',id)}catch(e){}}
+  }catch(e){$('#uploadMsg').className='bad';$('#uploadMsg').textContent='✗ '+e.message+' Your files are still loaded. Press the button to try again.'}
+  unlock();$('#uploadDriveBtn').disabled=false};
 
 /* ====== ANNOTATION WORKSPACE ====== */
 async function openAnnotation(convId){
+  if(busyBlock())return;
+  if(upOpen&&(spk[0]||spk[1])&&meta.conv.id!==convId&&!confirm(`The files loaded in Upload New are not uploaded yet. Opening "${convId}" clears them. Continue?`))return;
+  const seq=++openSeq,gone=()=>seq!==openSeq;upOpen=false;
   try{sessionStorage.setItem('aap_lastConv',convId)}catch(e){}
   currentConvId=convId;$('#navAnnotate').style.display='';navTo('annotate');
   $('#annotateTitle').textContent='Annotate: '+convId;$('#annotateStatus').textContent='Loading...';
@@ -989,10 +1063,13 @@ async function openAnnotation(convId){
     resetAudio();spk=[null,null];cur=0;meta.ok={};
     for(const id of ['editors','cutList','segBar','checks'])$('#'+id).innerHTML='';
     if($('#offset'))$('#offset').value=0;
-    $('#segInfo').textContent='';$('#timeDisplay').textContent='0:00.0 / 0:00.0';$('#submitAnnotation').disabled=true;
+    drawWave.key='';$('#segInfo').textContent='';$('#timeDisplay').textContent='0:00.0 / 0:00.0';$('#submitAnnotation').disabled=true;
     {const w=$('#wave');w.width=w.width}
-    const r=await api({action:'getConversation',userId:currentUser.userId,convId});
-    if(currentConvId!==convId)return;
+    /* everything at once: details, saved text, and the audio this browser holds */
+    const ask=a=>api({action:a,userId:currentUser.userId,convId});
+    const annP=ask('getAnnotation').catch(e=>({err:e})),c0P=audioCacheGet(convId,0),c1P=audioCacheGet(convId,1);
+    const r=await ask('getConversation');
+    if(gone())return;
     meta.conv={...r.conversation,id:convId,language:r.conversation.language};
     srv={id:convId,sig:null,status:r.conversation.status};
     /* A solo conversation stores one Speakers row and leaves spk2FileId
@@ -1013,8 +1090,8 @@ async function openAnnotation(convId){
     if(rows.length>=2){meta.spk=[spkFromSheet(rows[0]),spkFromSheet(rows[1])]}
     else if(rows.length===1){meta.spk=[spkFromSheet(rows[0]),{country:'India'}]}
     if(r.hasAnnotation){
-      const ann=await api({action:'getAnnotation',userId:currentUser.userId,convId});
-      if(currentConvId!==convId)return;
+      const ann=await annP;
+      if(gone())return;if(ann.err)throw ann.err;
       if(ann.annotation){
         srv.sig=sigOf(ann.annotation.segments);
         if(ann.annotation.segments)segs=ann.annotation.segments.map(s=>({
@@ -1042,14 +1119,14 @@ async function openAnnotation(convId){
     if(draft){segs=draft.segs;if(draft.ok)meta.ok=draft.ok}
     if(draft&&draft.offset!=null&&$('#offset'))$('#offset').value=draft.offset;
     /* audio this browser already has: load it without asking */
-    const c0=await audioCacheGet(convId,0),c1=soloMode?null:await audioCacheGet(convId,1);
-    if(currentConvId!==convId)return;
+    const c0=await c0P,c1=soloMode?null:await c1P;
+    if(gone())return;
     if(c0||c1){
       $('#annotateStatus').insertAdjacentHTML('afterbegin','<div class="ok" id="cacheMsg" style="margin-bottom:6px">\u2713 Audio is saved in this browser \u2014 loading it again'+(c0&&(c1||soloMode)?'':' (load the missing file below)')+'...</div>');
       if(c0)await loadAudioForAnnotate(0,c0);
-      if(c1)await loadAudioForAnnotate(1,c1);
+      if(c1&&!gone())await loadAudioForAnnotate(1,c1);
     }
-  }catch(e){$('#annotateStatus').textContent='Error: '+e.message;$('#annotateStatus').className='bad'}}
+  }catch(e){if(gone())return;$('#annotateStatus').textContent='Error: '+e.message;$('#annotateStatus').className='bad'}}
 
 /* Files from Drive are named <conversation>_spk1.wav / _spk2.wav, so a swapped
    or wrong file can be caught by name. Recordings can carry another name, so
@@ -1069,10 +1146,11 @@ function audioReady(){
 async function loadAudioForAnnotate(k,file){
   if(!file)return;
   if(!/\.wav$/i.test(file.name)){alert('Only .wav files are accepted. This file is: .'+file.name.split('.').pop());return}
-  try{const w=await readWav(file),err=formatErrors(w);
+  const seq=openSeq,conv=currentConvId;   // a late file must not land in another conversation
+  try{const w=await readWav(file),err=formatErrors(w);if(seq!==openSeq)return;
     if(err.length){alert('File rejected: '+err.join(', '));return}
-    w.x=toFloat(w);w.lv=levels(w.x);spk[k]=w;
-    if(currentConvId)audioCachePut(currentConvId,k,file);
+    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();if(seq!==openSeq)return;spk[k]=w;
+    if(conv)audioCachePut(conv,k,file);
     if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
     if(spk[0]&&spk[1]){
       applyOffset(segs.length>0);
@@ -1083,38 +1161,38 @@ async function loadAudioForAnnotate(k,file){
 
 function setupAnnotateWorkspace(){
   cur=0;buildConfirms();buildTagButtons();renderAnnotate();
+  $('#timeDisplay').textContent=`${T(au.currentTime)} / ${T(total)}`;
   const status=meta.conv.status||'';
   if(status==='Approved'||status==='Submitted'){
     $('#submitAnnotation').disabled=true;$('#saveAnnotation').disabled=status==='Approved';
-  }else{$('#submitAnnotation').disabled=false;$('#saveAnnotation').disabled=false}}
+  }else{$('#saveAnnotation').disabled=false;renderChecks()}}
+$('#leftInfo').onclick=()=>$('#checks').scrollIntoView({behavior:'smooth',block:'center'});
 
 /* ====== WAVEFORM & PLAYBACK ====== */
 function setSrc(v){if(!spk[0]||!spk[1])return;const t=au.currentTime,playing=!au.paused;
   if(!urls[v]){const n=Math.round(total*rules.rate),out=new Int16Array(n);
     if(v==='mix'){
-      // Smart mix: scale both speakers to prevent clipping and overlap distortion
-      // Find peak levels to normalize
-      let peak0=0,peak1=0;
-      for(let i=0;i<spk[0].x.length;i++){const a=Math.abs(spk[0].x[i]);if(a>peak0)peak0=a}
-      for(let i=0;i<spk[1].x.length;i++){const a=Math.abs(spk[1].x[i]);if(a>peak1)peak1=a}
-      // Scale factor: each speaker gets 0.65x to leave headroom for overlap
-      const g0=peak0>0?0.65/peak0:0.65, g1=peak1>0?0.65/peak1:0.65;
+      // Smart mix: each speaker gets 0.65 of full scale at their peak, to leave headroom for overlap
       for(const k of [0,1]){
-        const x=spk[k].x,o=pad[k],g=k?g1:g0;
-        for(let i=0;i<x.length;i++){
-          const s=out[i+o]+x[i]*g*32767;
-          out[i+o]=s>32767?32767:s<-32768?-32768:Math.round(s)}}
+        const x=spk[k].x,o=pad[k],pk=spk[k].lv.pk;let m=0;for(let i=0;i<pk.length;i++)if(pk[i]>m)m=pk[i];
+        for(let i=pk.length?pk.length*Math.round(FR*rules.rate):0;i<x.length;i++){const a=x[i]<0?-x[i]:x[i];if(a>m)m=a}
+        const g=(m>0?0.65/m:0.65)*32767,e=Math.min(x.length,n-o);
+        if(!k)for(let i=0;i<e;i++)out[i+o]=x[i]*g;
+        else for(let i=0;i<e;i++){const s=out[i+o]+x[i]*g;out[i+o]=s>32767?32767:s<-32768?-32768:s}}
     }else{
       // Single speaker — full volume
-      const k=+v,x=spk[k].x,o=pad[k];
-      for(let i=0;i<x.length;i++){out[i+o]=Math.round(x[i]*32767)}}
+      const x=spk[+v].x,o=pad[+v],e=Math.min(x.length,n-o);
+      for(let i=0;i<e;i++){const s=x[i]*32767;out[i+o]=s>32767?32767:s<-32768?-32768:s}}
     urls[v]=URL.createObjectURL(new Blob([wavHeader(n*2,rules.rate,16,1),out],{type:'audio/wav'}))}
   au.src=urls[v];au.currentTime=t||0;au.playbackRate=+$('#rateSelect').value;if(playing)au.play()}
 $('#srcSelect').onchange=e=>setSrc(e.target.value);
 $('#rateSelect').onchange=e=>{au.playbackRate=+e.target.value};
 
 function drawWave(){const c=$('#wave');if(!c||!c.clientWidth||!total)return;
-  const W=c.width=c.clientWidth*2,H=c.height=280,g=c.getContext('2d');
+  /* same audio, same cuts, same width: the picture is still right */
+  const key=[c.clientWidth,total,waveVer,segs.map(s=>s.start)].join();
+  if(key===drawWave.key&&c.width===c.clientWidth*2){drawHead();return}drawWave.key=key;
+  const back=drawWave.pic||(drawWave.pic=document.createElement('canvas')),W=back.width=c.clientWidth*2,H=back.height=280,g=back.getContext('2d');
   g.scale(2,2);const w=W/2,h=H/2,n=quiet.length;
   g.fillStyle='#0f172a';g.fillRect(0,0,w,h);
   // Draw quiet/silence regions as subtle highlight so user can see good cut zones
@@ -1130,8 +1208,11 @@ function drawWave(){const c=$('#wave');if(!c||!c.clientWidth||!total)return;
       const s=m/mx;g.fillRect(x,mid-s*h/4,1,Math.max(1,s*h/2))}}
   // Draw cut lines — green for quiet cuts, yellow for speech cuts
   segs.forEach((s,i)=>{if(!i)return;g.fillStyle=inSpeech(i)?'#fbbf24':'#34d399';g.fillRect(s.start/total*w-1,0,3,h)});
-  // Playhead
-  g.fillStyle='#fff';g.fillRect(au.currentTime/total*w,0,2,h)}
+  c.width=W;c.height=H;drawHead()}
+function drawHead(){const c=$('#wave'),p=drawWave.pic;if(!c||!p||!total||!p.width)return;
+  if(p.width!==c.clientWidth*2){if(c.clientWidth)drawWave();return}
+  const g=c.getContext('2d');g.setTransform(1,0,0,1,0,0);g.drawImage(p,0,0);
+  g.fillStyle='#fff';g.fillRect(au.currentTime/total*p.width,0,4,p.height)}
 
 let drag=-1,dragFrom=null;
 function waveAt(e){const r=$('#wave').getBoundingClientRect();return Math.max(0,Math.min(1,(e.clientX-r.left)/r.width))*total}
@@ -1153,7 +1234,7 @@ $('#wave').onpointerup=$('#wave').onpointercancel=()=>{if(drag>0){
 
 function tick(){if(stopAt!==null&&au.currentTime>=stopAt){au.pause();stopAt=null}
   $('#timeDisplay').textContent=`${T(au.currentTime)} / ${T(total)}`;
-  if($('#pg-annotate').style.display!=='none')drawWave();if(!au.paused)requestAnimationFrame(tick)}
+  if($('#pg-annotate').style.display!=='none')drawHead();if(!au.paused)requestAnimationFrame(tick)}
 au.onplay=tick;au.onseeked=au.onpause=()=>{if(au.paused)tick()};
 
 $('#playPause').onclick=()=>{if(!audioReady())return;stopAt=null;au.paused?au.play():au.pause()};
@@ -1323,11 +1404,11 @@ function renderEditors(){
     // Emotion chips
     const chips=el('div',{className:'chips',style:'margin-bottom:8px'});
     EMO.forEach((m,n)=>{const c=el('button',{textContent:m,title:`Alt+${n+1}`,className:d.emo===m?'on':''});
-      c.onclick=()=>{d.emo=d.emo===m?'':m;[...chips.children].forEach(x=>x.className=x.textContent===d.emo?'on':'');saveLocal();renderSegBar()};chips.append(c)});
+      c.onclick=()=>{d.emo=d.emo===m?'':m;[...chips.children].forEach(x=>x.className=x.textContent===d.emo?'on':'');saveLocal();renderSegBar();checksSoon()};chips.append(c)});
     card.append(chips);
     // Transcript
     const t=el('textarea',{className:'transcript',dir:'auto',placeholder:'Write exactly as spoken (include fillers, [laugh], [pause] etc.)',value:d.text||'',spellcheck:false});
-    t.dataset.k=k;t.oninput=()=>{d.text=t.value;saveLocal();renderSegBar()};t.onfocus=()=>{focusBox=t};card.append(t)
+    t.dataset.k=k;t.oninput=()=>{d.text=t.value;saveLocal();renderSegBar();checksSoon()};t.onfocus=()=>{focusBox=t};card.append(t)
     box.append(card)}}
 
 function insertTag(tag){const t=focusBox;if(!t){alert('Place your cursor in a text box first');return}
@@ -1374,11 +1455,13 @@ function problems(){const p=[],c=meta.conv;
     if(s.spk.some(d=>/\d{6,}/.test(d.text||'')))p.push(`Seg ${i+1}: long number detected (possible PII)`)});
   if(Object.values(meta.ok).filter(Boolean).length<6)p.push('Tick all boxes in Quality Checklist');return p}
 
-function renderChecks(){const p=problems();
+function checksSoon(){clearTimeout(checksSoon.t);checksSoon.t=setTimeout(()=>{if(segs.length)renderChecks()},300)}
+function renderChecks(){const p=problems(),done=LOCKED.includes(meta.conv.status);
+  const left=$('#leftInfo');if(left){left.textContent=done||!p.length?'':`${p.length} thing${p.length>1?'s':''} left before Submit`;left.style.display=done||!p.length?'none':''}
   $('#checks').innerHTML='';
   if(p.length){p.slice(0,40).forEach(t=>$('#checks').append(el('div',{className:'bad',style:'font-size:13px;margin:2px 0',textContent:'✗ '+t})))}
   else{$('#checks').append(el('div',{className:'ok',textContent:'✓ All checks passed. You can submit.'}))}
-  $('#submitAnnotation').disabled=!!p.length||!API_URL}
+  $('#submitAnnotation').disabled=done||!!p.length||!API_URL}
 
 /* ====== SAVE & SUBMIT ====== */
 function buildRecord(){const c=meta.conv;return{conversation:{...c,languageCode:LANGS[c.language]},
@@ -1427,8 +1510,13 @@ function cacheLoadedAudio(convId){[0,1].forEach(k=>{const w=spk[k];if(w&&w.file&
 
 function draftKey(convId){return 'aap:'+((currentUser&&currentUser.userId)||'')+':'+convId}
 function saveLocal(){if(!currentConvId||!segs.length)return;
-  try{localStorage.setItem(draftKey(currentConvId),JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now(),
-    ...(srv.id===currentConvId?{base:srv.sig}:{})}))}catch(e){}}
+  const key=draftKey(currentConvId),val=JSON.stringify({segs,ok:meta.ok,offset:$('#offset')?.value,ts:Date.now(),
+    ...(srv.id===currentConvId?{base:srv.sig}:{})});
+  for(;;){try{localStorage.setItem(key,val);return}catch(e){
+    /* full: drop the oldest set-aside copies first, never current work */
+    const old=Object.keys(localStorage).filter(k=>k.startsWith('aap_old:')).sort((a,b)=>(+a.split(':').pop())-(+b.split(':').pop()))[0];
+    if(!old){if(Date.now()-(saveLocal.t||0)>60000){saveLocal.t=Date.now();toast('This browser has no space left to keep your typing. Press Save Draft now.','warn')}return}
+    localStorage.removeItem(old)}}}
 function restoreLocal(convId){try{const s=JSON.parse(localStorage.getItem(draftKey(convId)));if(!s||!Array.isArray(s.segs)||!s.segs.length)return null;return s}catch(e){return null}}
 
 /* how many segments have anything written in them */
@@ -1442,8 +1530,9 @@ function sigOf(a){const t=JSON.stringify((a||[]).map(s=>[+s.start,+s.end,(s.spea
 let srv={id:null,sig:null,status:''},idNote=null;
 const LOCKED=['Submitted','Under Review','Approved'];
 /* The server now holds this draft (unless it was edited meanwhile) */
-function markSaved(convId,before,sig){try{const k=draftKey(convId),v=localStorage.getItem(k);
-  if(v)localStorage.setItem(k,JSON.stringify({...JSON.parse(v),base:sig,...(v===before?{saved:true}:{})}))}catch(e){}}
+function markSaved(convId,before,sig){try{const k=draftKey(convId),v=localStorage.getItem(k);if(!v)return true;
+  const d=JSON.parse(v),same=JSON.stringify(d.segs)===before;
+  localStorage.setItem(k,JSON.stringify({...d,base:sig,...(same?{saved:true}:{})}));return same}catch(e){return true}}
 /* Which work to open: this browser's draft or the server's? Returns the draft to use, or null for the server's. */
 function pickDraft(convId,serverSegs){
   const d=restoreLocal(convId);if(!d)return null;
@@ -1466,31 +1555,35 @@ function ensureOpenForSave(){
   else $('#annotateStatus').textContent='No conversation is open — open it from My Work.';
   return false}
 async function saveWork(status){
+  if(busyJob)throw new Error(busyJob+' Please wait.');
+  busyJob=`"${currentConvId}" is being saved.`;
+  try{return await saveWork2(status)}finally{busyJob=''}}
+async function saveWork2(status){
   saveLocal();
+  const before=JSON.stringify(segs),r=buildRecord();   // exactly what is on the page now
   let id=currentConvId,ids=null,note='';
   const ask=a=>api({action:a,userId:currentUser.userId,convId:id}).catch(e=>{if(/not found/i.test(e.message))return null;throw e});
   const [gc,ga]=await Promise.all([ask('getConversation'),ask('getAnnotation')]);
   const base=srv.id===id?srv:{sig:null,status:''},theirs=ga&&ga.annotation?sigOf(ga.annotation.segments):null;
-  const gone=!gc,changed=theirs!==null&&theirs!==base.sig&&theirs!==sigOf(buildRecord().segments),
+  const gone=!gc,changed=theirs!==null&&theirs!==base.sig&&theirs!==sigOf(r.segments),
     locked=gc&&LOCKED.includes(gc.conversation.status)&&!LOCKED.includes(base.status);
   if(gone||changed||locked){
     /* deleted meanwhile: same ID again with its audio. Otherwise: a separate copy */
     const nid=gone?id:await freeId(id);
     ids=await uploadAudio(meta.conv.language,nid,(n,f)=>{$('#annotateStatus').textContent=(gone?`"${id}" is no longer on the server. Uploading it again`:`Someone else has saved "${id}". Saving your work separately as "${nid}"`)+' ... '+Math.round(f*100)+'%'});
     if(soloMode&&gc&&gc.audioUrls&&gc.audioUrls.spk2)ids.spk2=(/[?&]id=([\w-]+)/.exec(gc.audioUrls.spk2)||[])[1]||'';
-    if(currentConvId!==id)throw new Error('another conversation was opened while saving. Open '+id+' and save again');
     if(!gone){
       note=`Someone else had already saved "${id}", so it was left unchanged. Your work is in "${nid}".`;
       localStorage.removeItem(draftKey(id));
       meta.conv.id=nid;if(meta.conv.convId)meta.conv.convId=nid;currentConvId=nid;
       try{sessionStorage.setItem('aap_lastConv',nid)}catch(e){}
       $('#annotateTitle').textContent='Annotate: '+nid;cacheLoadedAudio(nid)}
-    id=nid;srv={id,sig:null,status:''};saveLocal()}
-  const before=localStorage.getItem(draftKey(id)),r=buildRecord();
+    id=nid;srv={id,sig:null,status:''};r.conversation.id=id;if(r.conversation.convId)r.conversation.convId=id;saveLocal()}
   await api({action:'saveConversation',userId:currentUser.userId,
     record:r,annotationJson:JSON.stringify(r,null,2),transcriptCsv:buildCsv(r),status,...(ids?{spk1FileId:ids.spk1,spk2FileId:ids.spk2||''}:{})});
   const sig=sigOf(r.segments);srv={id,sig,status};meta.conv.status=status;
-  markSaved(id,before,sig);
+  if(!markSaved(id,before,sig))note+=' You typed more while it was saving: press Save Draft once more.';
+  patchList(id,{status,segCount:r.segments.length,duration:r.durationSec});
   return note}
 
 $('#saveAnnotation').onclick=async()=>{
@@ -1569,6 +1662,7 @@ $('#previewDownloadCsv').onclick=()=>{
   r.segments.forEach(seg=>{
     seg.speakers.forEach(sp=>{
       rows.push([seg.segment,T(seg.start),T(seg.end),(seg.end-seg.start).toFixed(1)+'s','Speaker '+sp.speaker,sp.emotion||'',sp.text||''])})});
+  if(!window.XLSX){alert('The Excel tool is still loading. Try again in a few seconds.');return}
   const wb=XLSX.utils.book_new();
   const ws=XLSX.utils.aoa_to_sheet(rows);
   const colW=headers.map((_,i)=>{let max=0;rows.forEach(r=>{const v=String(r[i]??'');if(v.length>max)max=v.length});return{wch:Math.min(max+2,50)}});
@@ -1579,11 +1673,13 @@ $('#previewDownloadCsv').onclick=()=>{
 /* ====== REVIEW ====== */
 async function openReview(convId){
   navTo('review');$('#reviewTitle').textContent='Review: '+convId;
-  const box=$('#reviewContent');box.innerHTML='<div class="empty">Loading...</div>';
+  const box=$('#reviewContent'),turn=pageTurn.review=(pageTurn.review||0)+1;box.innerHTML='<div class="empty">Loading...</div>';
   try{
+    const aP=api({action:'getAnnotation',userId:currentUser.userId,convId}).catch(e=>({err:e}));
     const r=await api({action:'getConversation',userId:currentUser.userId,convId});
     const c=r.conversation;let ann=null;
-    if(r.hasAnnotation){const a=await api({action:'getAnnotation',userId:currentUser.userId,convId});ann=a.annotation}
+    if(r.hasAnnotation){const a=await aP;if(a.err)throw a.err;ann=a.annotation}
+    if(turn!==pageTurn.review)return;
     box.innerHTML='';
     // Conversation info
     const info=el('div',{className:'card'});
@@ -1600,8 +1696,9 @@ async function openReview(convId){
       box.append(au);
       setTimeout(()=>{
         const rf0=$('#rf0'),rf1=$('#rf1');
-        if(rf0)rf0.onchange=e=>loadAudioForAnnotate(0,e.target.files[0]);
-        if(rf1)rf1.onchange=e=>loadAudioForAnnotate(1,e.target.files[0]);
+        [rf0,rf1].forEach(inp=>{if(inp)inp.onchange=e=>{const f=e.target.files[0];if(!f)return;
+          let p=inp.parentElement.querySelector('audio');if(p)URL.revokeObjectURL(p.src);else{p=el('audio',{controls:true,style:'width:100%;margin-top:6px'});inp.parentElement.append(p)}
+          p.src=URL.createObjectURL(f)}});
       },100);
     }
     // Annotation data
@@ -1628,13 +1725,13 @@ async function openReview(convId){
       const rejBtn=el('button',{className:'btn btn-r',textContent:'✗ Send Back for Rework'});
       appBtn.onclick=async()=>{if(!confirm('Approve this annotation?'))return;
         try{await api({action:'reviewAction',userId:currentUser.userId,convId,reviewAction:'approve',comments:ta.value});
-          alert('Approved!');loadConversations();navTo('conversations')}catch(e){alert(e.message)}};
+          patchList(convId,{status:'Approved'});toast('Approved','ok');navTo('conversations')}catch(e){alert(e.message)}};
       rejBtn.onclick=async()=>{if(!ta.value.trim()){alert('Please write what needs to be fixed');return}
         if(!confirm('Send back for rework?'))return;
         try{await api({action:'reviewAction',userId:currentUser.userId,convId,reviewAction:'rework',comments:ta.value});
-          alert('Sent back for rework.');loadConversations();navTo('conversations')}catch(e){alert(e.message)}};
+          patchList(convId,{status:'Rework'});toast('Sent back for rework','ok');navTo('conversations')}catch(e){alert(e.message)}};
       btns.append(appBtn,rejBtn);rbox.append(btns);box.append(rbox)}
-  }catch(e){box.innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
+  }catch(e){if(turn===pageTurn.review)box.innerHTML=`<div class="bad">${esc(e.message)}</div>`}}
 
 /* ====== USERS PAGE ====== */
 async function loadUsers(){
@@ -1675,7 +1772,7 @@ document.onkeydown=e=>{
   else if(e.altKey&&/^Digit[1-8]$/.test(e.code)&&focusBox){e.preventDefault();const k=+focusBox.dataset.k;$$('.chips')[k]?.children[+e.code.slice(5)-1]?.click()}
   else if(!typing&&e.key.toLowerCase()==='c')addCut(au.currentTime)};
 
-onresize=()=>{if($('#pg-annotate').style.display!=='none')drawWave()};
+onresize=()=>{cancelAnimationFrame(drawWave.r);drawWave.r=requestAnimationFrame(()=>{if($('#pg-annotate').style.display!=='none')drawWave()})};
 
 /* ====== EXPORT DATA ====== */
 let _exportLangsBuilt=false;
@@ -1716,7 +1813,8 @@ $('#exportExcelBtn').onclick=async()=>{
     const r=await api({action:'exportData',admin:code,language:getSelectedExportLangs(),statusFilter:$('#exportStatus').value});
     if(!r.rows||!r.rows.length){$('#exportMsg').textContent='No data found for the selected filters.';$('#exportMsg').className='warn';$('#exportExcelBtn').disabled=false;return}
 
-    const wb=XLSX.utils.book_new();
+    if(!window.XLSX){alert('The Excel tool is still loading. Try again in a few seconds.');return}
+  const wb=XLSX.utils.book_new();
 
     // ---- 1) SUMMARY SHEET ----
     // Group by language
@@ -1894,3 +1992,4 @@ $('#loadFoldersBtn').onclick=async()=>{
 
 /* ====== INIT ====== */
 if(API_URL){fetch(API_URL).then(r=>r.json()).then(j=>{if(j.rules)rules=j.rules}).catch(()=>{})}
+try{if(localStorage.getItem('aap_guideOff'))$('#annotateGuide').style.display='none'}catch(e){}
