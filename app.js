@@ -494,7 +494,7 @@ const ISSUES={"l_problem": "Problem",
  "long_f": "Ask your admin before you cut it.",
  "fake24_p": "This is a 16-bit recording saved as 24-bit. The label says 24, but the fine detail of the sound is missing and cannot come back.",
  "fake24_f": "Upload the original 24-bit file from the recorder. If there is none, record again in 24-bit.",
- "fake48_p": "This is not a real 48 kHz recording. There is no sound at all above {k} kHz, so it was recorded at a lower quality and then converted.",
+ "fake48_p": "This file was converted to 48 kHz from about {r} kHz. A real 48 kHz recording has sound up to about 20 kHz. In this file everything above {k} kHz is completely empty, even while the person talks.",
  "fake48_f": "Upload the first, unedited file from the recorder. If it is the same, record again at 48 kHz. Do not record from a phone call, WhatsApp or a Bluetooth mic.",
  "wall_p": "There is almost no sound above {k} kHz. This happens with MP3, WhatsApp or a Bluetooth mic.",
  "wall_f": "Upload the original file if you have it. For the next recording use a wired mic.",
@@ -504,6 +504,8 @@ const ISSUES={"l_problem": "Problem",
  "late_f": "Listen to that part. If you hear Speaker {b}, record again.",
  "empty_p": "Nobody talks from {t1} to {t2} ({s} seconds). The real conversation is only {len} long.",
  "empty_f": "Ask your admin for approval before you upload or annotate this file.",
+ "shift_p": "Speaker 2 is moved by {s} seconds, but both files have the same length, so they were probably started together.",
+ "shift_f": "Play both speakers together. If the answers do not fit the questions, stop and tell your admin.",
  "lang_p": "The file name says {x}, but you are working in {y}.",
  "lang_f": "Press Logout, choose {x}, log in again, then upload.",
  "notpcm_p": "The sound in this file is compressed. We need a plain WAV (PCM).",
@@ -686,7 +688,13 @@ function snapToQuiet(t,radius){
   // Fallback: just find quietest point in range
   const qp=quietestPoint(a,b);
   return snapToZeroCrossing(qp)}
+/* Two files of the same length were started and stopped together: nothing to shift.
+   Otherwise a shift can only be measured from sound that is in BOTH files. Clean
+   files share none, and matching their turns of talking gives a wrong answer of
+   many seconds, so weak or lonely matches are refused (null = leave it at 0). */
+const sameLength=()=>Math.abs(spk[0].n-spk[1].n)<rules.rate*.5;
 function findOffset(){
+  if(sameLength())return 0;
   // === SMART OFFSET DETECTION ===
   // Uses energy envelope cross-correlation (like Premiere Pro) instead of raw waveform.
   // Energy envelopes are much more robust — they match the loudness pattern
@@ -762,8 +770,8 @@ function findOffset(){
   results.sort((a,b)=>b.score-a.score);
 
   // Take top results with score > 0.15 (stricter threshold)
-  const good=results.filter(r=>r.score>0.15);
-  if(good.length<2)return null;
+  const good=results.filter(r=>r.score>0.4);
+  if(good.length<3)return null;
 
   // Find the offset that most results agree on (within ±100ms)
   let bestCluster=[],bestCount=0;
@@ -771,7 +779,7 @@ function findOffset(){
     const cluster=good.filter(g=>Math.abs(g.d-r.d)<0.1);
     if(cluster.length>bestCount){bestCount=cluster.length;bestCluster=cluster}}
 
-  if(bestCluster.length<2)return null;
+  if(bestCluster.length<3)return null;
 
   // Average the cluster
   let avg=0;for(const r of bestCluster)avg+=r.d;avg/=bestCluster.length;
@@ -879,7 +887,7 @@ async function loadAudio(k,file){
     if(d&&!d.ok&&!d.ours)card('stop','fake24');
     {const l=langOfName(file.name),c=meta.conv.language;if(l&&c&&l!==c&&![...box.querySelectorAll('.issue')].some(i=>i.issue.key==='lang'))card('warn','lang',{x:l,y:c})}
     await breathe();{const{wall,high:hb}=await spectrum(w.x,w.rate);if(stale())return;
-      if(wall&&hb<-95)card('warn','fake48',{k:(wall/1000).toFixed(1)});
+      if(wall&&hb<-95)card('warn','fake48',{k:(wall/1000).toFixed(1),r:[8,11,12,16,22,24,32,44].find(r=>r*500>=wall)||44});
       else if(hb<-70||(wall&&wall<8600))card('warn','wall',{k:wall?(wall/1000).toFixed(1):10})}
     done();
   }catch(e){if(stale())return;console.warn('[app] audio',e);card('stop','broken');done();return}
@@ -1120,13 +1128,13 @@ function onBothLoaded(){
   const d=findOffset();
   if(d===null){
     $('#syncMsg').className='warn';
-    $('#syncMsg').textContent='Auto align failed. Listen and set offset manually, or leave at 0 if both recordings started together (e.g. RØDE Reporter).';
+    $('#syncMsg').textContent='The offset is 0. That is right if both recordings were started together. If they were not, listen and type the offset (in seconds).';
   }else if(d===0||Math.abs(d)<0.03){
     $('#syncMsg').className='ok';
-    $('#syncMsg').textContent='✓ Recordings are already in sync (same device / RØDE Reporter). No offset needed.';
+    $('#syncMsg').textContent='✓ Both recordings were started together. No offset needed.';
   }else{
     $('#syncMsg').className='ok';
-    $('#syncMsg').textContent='✓ Speaker 2 starts '+d.toFixed(3)+' seconds '+(d>0?'later':'earlier')+'. Auto-aligned. If it sounds wrong, adjust manually.';
+    $('#syncMsg').textContent='✓ Speaker 2 starts '+d.toFixed(3)+' seconds '+(d>0?'later':'earlier')+'. Auto-aligned. Play both together and check that questions and answers fit. If not, type 0 and press Apply.';
   }
   $('#offset').value=d===null?0:(d||0).toFixed(3);applyOffset();   // also shows the bleed result
   updateUploadSteps(2);}
@@ -1413,6 +1421,7 @@ async function loadAudioForAnnotate(k,file){
       if(!segs.length)autoCut();
       $('#annotateStatus').textContent='✓ Audio loaded. Start annotating.';$('#annotateStatus').className='ok';
       showBleed($('#annotateStatus'));showEmpty($('#annotateStatus'));
+      {const sh=Math.abs(pad[1]-pad[0])/rules.rate;if(!soloMode&&sh>1&&sameLength())$('#annotateStatus').append(issueCard('warn','shift',{s:sh.toFixed(1)}))}
       [0,1].forEach(j=>{const x=spk[j],d=x&&!x.silent&&(x.depth=x.depth||realDepth(x));
         if(d&&!d.ok&&!d.ours)$('#annotateStatus').append(issueCard('warn','fake24',{},x.file&&x.file.name))});
       setupAnnotateWorkspace()}}catch(e){alert(e.message)}}
