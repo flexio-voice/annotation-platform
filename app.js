@@ -494,9 +494,9 @@ const ISSUES={"l_problem": "Problem",
  "long_f": "Ask your admin before you cut it.",
  "fake24_p": "This is a 16-bit recording saved as 24-bit. The label says 24, but the fine detail of the sound is missing and cannot come back.",
  "fake24_f": "Upload the original 24-bit file from the recorder. If there is none, record again in 24-bit.",
- "fake48_p": "This file was converted to 48 kHz from about {r} kHz. A real 48 kHz recording has sound up to about 20 kHz. In this file everything above {k} kHz is completely empty, even while the person talks.",
- "fake48_f": "Upload the first, unedited file from the recorder. If it is the same, record again at 48 kHz. Do not record from a phone call, WhatsApp or a Bluetooth mic.",
- "wall_p": "There is almost no sound above {k} kHz. This happens with MP3, WhatsApp or a Bluetooth mic.",
+ "fake48_p": "This file says 48 kHz, but its sound has only {r} kHz quality. It is not a real 48 kHz recording.",
+ "fake48_f": "Choose the first file that came out of the recorder, before any editing or tool. If you see this message again, set the recorder to 48 kHz and record again.",
+ "wall_p": "The sound quality of this file is lower than a real 48 kHz recording. This happens with MP3, WhatsApp or a Bluetooth mic.",
  "wall_f": "Upload the original file if you have it. For the next recording use a wired mic.",
  "bleed_p": "Speaker {b}'s voice is in the Speaker {a} file.",
  "bleed_f": "Record again. Sit in separate rooms and both wear wired earphones.",
@@ -887,8 +887,8 @@ async function loadAudio(k,file){
     if(d&&!d.ok&&!d.ours)card('stop','fake24');
     {const l=langOfName(file.name),c=meta.conv.language;if(l&&c&&l!==c&&![...box.querySelectorAll('.issue')].some(i=>i.issue.key==='lang'))card('warn','lang',{x:l,y:c})}
     await breathe();{const{wall,high:hb}=await spectrum(w.x,w.rate);if(stale())return;
-      if(wall&&hb<-95)card('warn','fake48',{k:(wall/1000).toFixed(1),r:[8,11,12,16,22,24,32,44].find(r=>r*500>=wall)||44});
-      else if(hb<-70||(wall&&wall<8600))card('warn','wall',{k:wall?(wall/1000).toFixed(1):10})}
+      if(wall&&hb<-95)card('warn','fake48',{r:[8,11,12,16,22,24,32,44].find(r=>r*500>=wall)||44});
+      else if(hb<-70||(wall&&wall<8600))card('warn','wall')}
     done();
   }catch(e){if(stale())return;console.warn('[app] audio',e);card('stop','broken');done();return}
   if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
