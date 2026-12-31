@@ -502,6 +502,8 @@ const ISSUES={"l_problem": "Problem",
  "bleed_f": "Record again. Sit in separate rooms and both wear wired earphones.",
  "late_p": "Speaker {b}'s voice seems to come into the Speaker {a} file from about {t}.",
  "late_f": "Listen to that part. If you hear Speaker {b}, record again.",
+ "leak_p": "The other person's voice is {how}in the Speaker {a} file, about {db} dB below, {from}.",
+ "leak_f": "Listen before you go on. Record again if you can hear it.",
  "empty_p": "Nobody talks from {t1} to {t2} ({s} seconds). The real conversation is only {len} long.",
  "empty_f": "Ask your admin for approval before you upload or annotate this file.",
  "shift_p": "Speaker 2 is moved by {s} seconds, but both files have the same length, so they were probably started together.",
@@ -881,7 +883,7 @@ async function loadAudio(k,file){
   const seq=openSeq,turn=pageTurn['f'+k]=(pageTurn['f'+k]||0)+1,stale=()=>seq!==openSeq||turn!==pageTurn['f'+k];
   try{const w=await readWav(file),err=formatIssues(w);if(stale())return;
     if(err.length){err.forEach(i=>card('stop',i.key,i.p));done();return}
-    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();if(stale())return;spk[k]=w;
+    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();w.ev=voiceEnv(w.x,w.rate);await breathe();if(stale())return;spk[k]=w;
     line(`✓ ${w.rate} Hz / ${w.bits}-bit / ${T(w.n/w.rate)}`,'ok');
     const d=w.depth=realDepth(w);
     if(d&&!d.ok&&!d.ours)card('stop','fake24');
@@ -1043,6 +1045,7 @@ function resetAudio(){segs=[];total=0;au.pause();au.removeAttribute('src');Objec
    threshold as the recording tool's QC, but here we have both files, so
    we also search the playback delay (network + speaker, 0-600 ms). */
 const BLEED_DB=8, BLEED_FAINT=-30, BLEED_NONE=-45, BLEED_FR=0.04;   // other voice within 30 dB of own = re-record; 30-40 dB below = listen
+const LEAK_SURE=-29, LEAK_FAINT=-42;   // speech-band check: only warns, never blocks
 function bleedEnv(x,rate){const h=Math.round(rate*BLEED_FR),n=Math.floor(x.length/h),o=new Float32Array(n);
   for(let i=0;i<n;i++){let e=0;for(let k=i*h;k<(i+1)*h;k++)e+=x[k]*x[k];o[i]=Math.sqrt(e/h)}return o}
 function pctOf(arr,p){if(!arr.length)return 0;const a=Float64Array.from(arr).sort();return a[Math.min(a.length-1,Math.max(0,Math.floor(a.length*p)))]}
@@ -1072,13 +1075,51 @@ function bleedStretch(k){
   /* where does the other one really talk, and from which level on */
   const win=[];for(let s=0;s+W<=n;s+=H){const r=Float32Array.from(R.subarray(s,s+W)).sort(),v=p=>r[Math.floor(W*p)];win.push(v(.85)>top*.25?[v(.8),v(.35)]:null)}
   let found=null;const wl=new Float32Array(W),wq=new Float32Array(W);
-  for(const lag of [0,3,6,9,12,16,20,-4,-8]){let run=0,from=0;
+  for(const lag of [0,3,6,9,12,16,20,-4,-8]){let run=0,from=0,db=0;
     win.forEach((lim,j)=>{let hit=false,a=0,b=0;const s=j*H;
       if(lim){for(let i=Math.max(0,-lag);i<W&&s+i+lag<L.length;i++){const r=R[s+i];if(r>=lim[0])wl[a++]=L[s+i+lag];else if(r<=lim[1])wq[b++]=L[s+i+lag]}
-        if(a>=15&&b>=15){const fl=q(wl.subarray(0,a),.2),fq=q(wq.subarray(0,b),.2);hit=20*Math.log10((fl+1e-9)/(fq+1e-9))>=BLEED_DB+2&&20*Math.log10((fl+1e-9)/own)>-30}}
+        if(a>=15&&b>=15){const fl=q(wl.subarray(0,a),.2),fq=q(wq.subarray(0,b),.2);db=20*Math.log10((fl+1e-9)/own);hit=20*Math.log10((fl+1e-9)/(fq+1e-9))>=BLEED_DB+2&&db>-30}}
       if(hit){if(!run)from=s;run++}else run=0;
-      if(run>=2&&(!found||from<found.from))found={from}})}
-  return found&&{sec:found.from*BLEED_FR+(d<0?-d*BLEED_FR:0)+pad[k]/rules.rate}}
+      if(run>=2&&(!found||from<found.from))found={from,db}})}
+  return found&&{db:found.db,sec:found.from*BLEED_FR+(d<0?-d*BLEED_FR:0)+pad[k]/rules.rate}}
+/* Mains hum (50 Hz) can hide a weak leak from the two checks above, so this one
+   hears only the speech band, 400-3400 Hz. While this speaker is silent, does the
+   sound here follow the other voice? r = how well, level = dB against the own
+   voice. Same as the recording tool (leakFit in record.js). */
+function voiceEnv(x,rate){const h=Math.round(rate*BLEED_FR),n=Math.floor(x.length/h),o=new Float32Array(n),
+    [A,B,C]=[[1,400,.5412],[1,400,1.3066],[0,3400,.7071]].map(([hp,f,Q])=>{const w=2*Math.PI*f/rate,al=Math.sin(w)/2/Q,c=Math.cos(w),g=1+al,k=(hp?1+c:1-c)/2;return[k/g,(hp?-2:2)*k/g,-2*c/g,(1-al)/g]});
+  let a=0,b=0,c=0,d=0,e=0,f=0;
+  for(let i=0,j=0;i<n;i++){let s=0;for(const z=j+h;j<z;j++){
+      let u=x[j],y=A[0]*u+a;a=A[1]*u-A[2]*y+b;b=A[0]*u-A[3]*y;
+      u=y;y=B[0]*u+c;c=B[1]*u-B[2]*y+d;d=B[0]*u-B[3]*y;
+      u=y;y=C[0]*u+e;e=C[1]*u-C[2]*y+f;f=C[0]*u-C[3]*y;s+=y*y}
+    o[i]=Math.sqrt(s/h)}
+  return o}
+function leakFit(loc,rem,need,cut){
+  const own=pctOf(loc,.95),voice=pctOf(rem,.95),N=loc.length,mine=new Uint8Array(N);let best=null;
+  if(!(own>.002)||!(voice>.0004))return null;
+  for(let m=0;m<N;m++)if(loc[m]>own*cut)mine.fill(1,Math.max(0,m-2),m+8);   // own voice and its room echo
+  for(let lag=-10;lag<=30;lag++){let n=0,x=0,y=0,xx=0,yy=0,xy=0,hi=0,hn=0,hq=0,lo=0,ln=0,lq=0;
+    for(let i=Math.max(0,lag);i<N&&i-lag<rem.length;i++){if(mine[i])continue;
+      const a=rem[i-lag],b=loc[i];n++;x+=a;y+=b;xx+=a*a;yy+=b*b;xy+=a*b;
+      if(a>voice*.4){hi+=b*b;hq+=a*a;hn++}else if(a<voice*.08){lo+=b*b;lq+=a*a;ln++}}
+    if(n<need||hn<need/6||ln<need/6)continue;
+    const r=(n*xy-x*y)/(Math.sqrt((n*xx-x*x)*(n*yy-y*y))+1e-18);
+    if(!best||r>best.r)best={r,gain:(hi/hn-lo/ln)/(hq/hn-lq/ln)}}
+  return{r:best?best.r:0,level:best&&best.r>=.5&&best.gain>0?10*Math.log10(best.gain*voice*voice/(own*own)):-99}}
+/* the whole file, then 40 s stretches for a leak in one part only: two neighbours
+   or one very clear one. The second pass finds a leak so loud that it was taken
+   for the own voice. */
+function voiceLeak(k){
+  const o=1-k,ev=w=>w.ev||(w.ev=voiceEnv(w.x,w.rate||rules.rate)),d=Math.round((pad[k]-pad[o])/Math.round(rules.rate*BLEED_FR));
+  let L=ev(spk[k]),R=ev(spk[o]);if(d>0)R=R.subarray(Math.min(d,R.length));else if(d<0)L=L.subarray(Math.min(-d,L.length));
+  const f=leakFit(L,R,300,.2),all=f&&f.level>LEAK_SURE?f.level:0;let part=null;
+  for(const cut of all?[.2]:[.2,.5]){let last=null;
+    for(let s=0;s+500<=L.length&&!part;s+=500){const g=leakFit(L.subarray(s,s+1000),R.subarray(s,s+1000),160,cut),hit=g&&g.level>LEAK_SURE?g:null;
+      if(hit&&(last||hit.r>.8))part={s:last?s-500:s,level:hit.level};last=hit}
+    if(part)break}
+  return{sure:!!(all||part),level:all||(part?part.level:f?f.level:-99),none:!all&&!part&&!!f&&f.r>0&&f.r<.3,
+    from:!part?'in many places':part.s?'from '+T(part.s*BLEED_FR+(d<0?-d*BLEED_FR:0)+pad[k]/rules.rate).slice(0,-2):'from the start'}}
 /* same files, same offset: same answer, so work it out once */
 function bleedReport(){const c=bleedReport.c;if(c&&c.v===waveVer&&c.a===spk[0]&&c.b===spk[1])return c.r;
   const r=bleedReport2();bleedReport.c={v:waveVer,a:spk[0],b:spk[1],r};return r}
@@ -1086,8 +1127,12 @@ function bleedReport2(){
   const out=[];
   for(const k of [0,1]){const r=measureBleed(k);if(!r)continue;
     const me='Speaker '+(k+1),them='Speaker '+(2-k);
-    const late=r.db<BLEED_DB||r.ratioDb<=BLEED_FAINT?bleedStretch(k):null;
-    if(late)out.push({cls:'warn',k,iss:['warn','late',{a:k+1,b:2-k,t:T(late.sec)}],text:`⚠ ${me} file: ${them}'s voice seems to come in from about ${T(late.sec)}. Listen to that part. If you hear ${them}, record again.`,r});
+    const late=r.db<BLEED_DB||r.ratioDb<=BLEED_FAINT?bleedStretch(k):null,v=voiceLeak(k),old=r.db>=BLEED_DB&&r.ratioDb>BLEED_FAINT;
+    const seen=r.db>=BLEED_DB&&r.ratioDb>=BLEED_NONE;
+    if((old||late)&&v.none&&(late?late.db:r.ratioDb)<-22)out.push({cls:'ok',k,text:`✓ ${me} file: clean — ${them}'s voice not found`,r});   // nothing here follows the other voice: it was only noise
+    else if(!old&&!late&&v.sure)out.push({cls:'warn',k,iss:['warn','leak',{a:k+1,b:2-k,how:v.level<-20?'faintly ':'',db:Math.max(1,Math.round(-v.level)),from:v.from}],text:`⚠ ${me} file: ${them}'s voice is in this file, about ${Math.round(-v.level)} dB below ${me}. Listen before you go on.`,r});
+    else if(!old&&!late&&!seen&&v.level>LEAK_FAINT)out.push({cls:'warn',k,text:`⚠ ${me} file: ${them}'s voice is faintly audible (${Math.round(-v.level)} dB below ${me}) — listen once before submitting`,r});
+    else if(late)out.push({cls:'warn',k,iss:['warn','late',{a:k+1,b:2-k,t:T(late.sec)}],text:`⚠ ${me} file: ${them}'s voice seems to come in from about ${T(late.sec)}. Listen to that part. If you hear ${them}, record again.`,r});
     else if(r.db<BLEED_DB||r.ratioDb<BLEED_NONE)out.push({cls:'ok',k,text:`✓ ${me} file: clean — ${them}'s voice not found`,r});
     else if(r.ratioDb<=BLEED_FAINT)out.push({cls:'warn',k,text:`⚠ ${me} file: ${them}'s voice is faintly audible (${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — listen once before submitting`,r});
     else out.push({cls:'bad',k,iss:['stop','bleed',{a:k+1,b:2-k}],text:`✗ ${me} file: ${them}'s voice is in this file (only ${Math.abs(r.ratioDb).toFixed(0)} dB below ${me}) — cross-channel bleed, re-record ${me} with wired earphones`,r})}
@@ -1413,7 +1458,7 @@ async function loadAudioForAnnotate(k,file){
   const seq=openSeq,conv=currentConvId;   // a late file must not land in another conversation
   try{const w=await readWav(file),err=formatErrors(w);if(seq!==openSeq)return;
     if(err.length){alert('File rejected: '+err.join(', '));return}
-    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();if(seq!==openSeq)return;spk[k]=w;
+    await breathe();w.x=toFloat(w);await breathe();w.lv=levels(w.x);await breathe();w.ev=voiceEnv(w.x,w.rate);await breathe();if(seq!==openSeq)return;spk[k]=w;
     if(conv)audioCachePut(conv,k,file);
     if(soloMode&&spk[0]&&!spk[1])makeSoloPartner();
     if(spk[0]&&spk[1]){
@@ -2114,7 +2159,18 @@ $('#exportExcelBtn').onclick=async()=>{
   if(!code){$('#exportMsg').textContent='Enter admin code';$('#exportMsg').className='bad';return}
   $('#exportExcelBtn').disabled=true;$('#exportMsg').textContent='Loading data...';$('#exportMsg').className='';
   try{
-    const r=await api({action:'exportData',admin:code,language:getSelectedExportLangs(),statusFilter:$('#exportStatus').value});
+    const st0=$('#exportStatus').value,sel0=getSelectedExportLangs().split(',').filter(Boolean),ask=(language,statusFilter)=>api({action:'exportData',admin:code,language,statusFilter});
+    const r=await ask(sel0.join(','),st0);r.rows=r.rows||[];
+    /* My Work is the full list. Whatever the answer above left out is asked for once more, so nothing is missing without being told */
+    const rowKey=x=>[x.convId,x.language,x.annotatorId].join('|');
+    const inLang=((await api({action:'myConversations',userId:currentUser.userId,language:'',status:''})).conversations||[]).filter(c=>!sel0.length||sel0.includes(c.language)),want=inLang.filter(c=>!st0||c.status===st0);
+    const lost=()=>{const h=new Set(r.rows.map(rowKey));return want.filter(c=>!h.has(rowKey(c)))};
+    for(const p of new Set(lost().map(c=>c.language+'|'+c.status))){const [l,s]=p.split('|');$('#exportMsg').textContent=`Loading ${l}, ${s}...`;
+      const more=(await ask(l,s)).rows||[],h=new Set(r.rows.map(rowKey));r.rows.push(...more.filter(x=>!h.has(rowKey(x))))}
+    const gone=lost().map(c=>c.convId),byKey=new Map(r.rows.map(x=>[rowKey(x),x])),withText=new Set(r.rows.filter(x=>x.segment||x.segment===0).map(rowKey));
+    const noText=want.filter(c=>+c.segCount>0&&byKey.has(rowKey(c))&&!withText.has(rowKey(c))).map(c=>c.convId);
+    const count=a=>Object.entries(a.reduce((o,c)=>(o[c.status]=(o[c.status]||0)+1,o),{})).map(([k,n])=>n+' '+k).join(', ');
+    const out=inLang.filter(c=>st0&&c.status!==st0);r.totalConversations=byKey.size;r.totalRows=r.rows.length;
     if(!r.rows||!r.rows.length){$('#exportMsg').textContent='No data found for the selected filters.';$('#exportMsg').className='warn';$('#exportExcelBtn').disabled=false;return}
 
     if(!window.XLSX){alert('The Excel tool is still loading. Try again in a few seconds.');return}
@@ -2127,7 +2183,8 @@ $('#exportExcelBtn').onclick=async()=>{
       const lang=row.language||'Unknown';
       if(!byLang[lang])byLang[lang]={convIds:new Set(),segments:0,approved:0,submitted:0,inProgress:0,uploaded:0,rework:0,rows:[]};
       const g=byLang[lang];
-      g.convIds.add(row.convId);
+      if(g.convIds.has(rowKey(row))){if(row.segment)g.segments++;g.rows.push(row);return}      // each conversation is counted once
+      g.convIds.add(rowKey(row));
       if(row.segment)g.segments++;
       g.rows.push(row);
       const st=(row.status||'').toLowerCase();
@@ -2170,7 +2227,7 @@ $('#exportExcelBtn').onclick=async()=>{
     // Unique conversations
     const seenConv=new Set();const convRows=[];
     r.rows.forEach(row=>{
-      if(!seenConv.has(row.convId)){seenConv.add(row.convId);convRows.push(row)}
+      const k=rowKey(row);if(!seenConv.has(k)){seenConv.add(k);convRows.push(row)}
     });
     const convData=[convHeaders];
     convRows.forEach(row=>{convData.push(convKeys.map(k=>{
@@ -2258,8 +2315,11 @@ $('#exportExcelBtn').onclick=async()=>{
     const lang=langVal?langVal.replace(/,/g,'_'):'all';
     const status=$('#exportStatus').value||'all';
     XLSX.writeFile(wb,`annotation_export_${lang}_${status}_${new Date().toISOString().slice(0,10)}.xlsx`);
-    $('#exportMsg').textContent=`✓ Downloaded! ${r.totalConversations} conversations, ${r.totalRows} rows — ${Object.keys(byLang).length} language sheets created.`;
-    $('#exportMsg').className='ok';
+    const box=$('#exportMsg'),line=(cls,t)=>box.append(el('div',{className:cls,textContent:t}));box.className='';box.textContent='';
+    line('ok',`✓ Downloaded: ${byKey.size} conversations (${count([...byKey.values()])}), ${r.totalRows} rows.`);
+    if(out.length)line('warn',`${out.length} more are NOT in this file, because the status filter is "${st0}": ${count(out)}. For all of them choose "All statuses".`);
+    if(gone.length)line('bad','Missing, please export again: '+gone.join(', '));
+    if(noText.length)line('bad','The text of these could not be read, please export again: '+noText.join(', '));
   }catch(e){$('#exportMsg').textContent='Error: '+e.message;$('#exportMsg').className='bad'}
   $('#exportExcelBtn').disabled=false};
 

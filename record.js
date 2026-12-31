@@ -914,7 +914,7 @@ function startRefCapture(goOn) {
     refAnalyser = audioCtx.createAnalyser();
     refAnalyser.fftSize = 2048;
     refAnalyser.smoothingTimeConstant = 0;
-    audioCtx.createMediaStreamSource(remoteStream).connect(refAnalyser);
+    voiceBand(audioCtx, audioCtx.createMediaStreamSource(remoteStream), refAnalyser);
     var buf = new Float32Array(refAnalyser.fftSize);
     refTimer = setInterval(function() {
       if (!isRecording) return;
@@ -1007,6 +1007,32 @@ function bleedStretch(loc, rem) {
   return found;
 }
 
+/* A faint leak under a noisy mic: look only at the moments this person is silent.
+   If what is left there goes up and down together with the other person's speech, it
+   is that speech, however steady the hum around it. Level = how loud it is against
+   this person's own voice. sft: rem frame j is heard in loc at j + sft. */
+const LEAK_BAD_DB = -32, LEAK_FAINT_DB = -42, LEAK_FILE_DB = -31;      // a finished file gets a little more room than the live meter
+function leakFit(loc, rem, from, to, need, ownKnown, cut) {
+  cut = cut || 0.2;                                // louder than this share of the own voice = own voice
+  var own = ownKnown || pct(loc.slice().sort(function(a, b) { return a - b; }), 0.95), voice = pct(rem.slice().sort(function(a, b) { return a - b; }), 0.95), best = null, mine = [];
+  if (!(own > 0.002) || !(voice > 0.0004)) return null;
+  for (var m = 0; m < loc.length; m++) if (loc[m] > own * cut) for (var z = -2; z <= 7; z++) mine[m + z] = 1;       // own voice, its start and its echo in the room
+  for (var sft = from; sft <= to; sft++) {
+    var n = 0, x = 0, y = 0, xx = 0, yy = 0, xy = 0, hi = 0, hn = 0, lo = 0, ln = 0, hq = 0, lq = 0;
+    for (var i = Math.max(0, sft); i < loc.length; i++) {
+      var j = i - sft; if (j >= rem.length) break;
+      if (mine[i]) continue;
+      var a = rem[j], b = loc[i]; n++; x += a; y += b; xx += a * a; yy += b * b; xy += a * b;
+      if (a > voice * 0.4) { hi += b * b; hq += a * a; hn++; } else if (a < voice * 0.08) { lo += b * b; lq += a * a; ln++; }
+    }
+    if (n < need || hn < need / 6 || ln < need / 6) continue;
+    var r = (n * xy - x * y) / (Math.sqrt((n * xx - x * x) * (n * yy - y * y)) + 1e-18);
+    if (!best || r > best.r) best = { r: r, gain: (hi / hn - lo / ln) / (hq / hn - lq / ln), n: n };
+  }
+  if (!best || best.r < 0.5 || !(best.gain > 0)) return { r: best ? best.r : 0, level: -99 };
+  return { r: best.r, level: 10 * Math.log10(best.gain * voice * voice / (own * own)) };
+}
+
 /* The verdict on a finished file: the whole of it, then stretch by stretch */
 async function judgeFile(loc, rem, stop) {
   var best = null;
@@ -1022,6 +1048,24 @@ async function judgeFile(loc, rem, stop) {
     var w = bleedStretch(loc, rem);
     if (w) { best.verdict = 'bleed'; best.from = w.sec; best.ratioDb = w.ratioDb; }
   }
+  var f = leakFit(loc, rem, -10, 30, 300), told = best.verdict === 'bleed', sure = false;
+  if (f && f.level > LEAK_FAINT_DB) {
+    sure = f.level > LEAK_FILE_DB;
+    if (!told) { best.verdict = sure ? 'bleed' : 'faint'; best.ratioDb = f.level; }
+  }
+  /* a leak in one part only: 40 s stretches, two neighbours or one very clear one.
+     The second pass (0.5) finds a leak so loud that it was taken for the own voice. */
+  for (var p = 0; p < 2 && !sure; p++) for (var k = 0, last = null; k + 500 <= loc.length && !sure; k += 500) {
+    var g = leakFit(loc.slice(k, k + 1000), rem.slice(k, k + 1000), -10, 30, 160, 0, p ? 0.5 : 0.2), hit = g && g.level > LEAK_FILE_DB ? g : null;
+    if (hit && (last || hit.r > 0.8)) {
+      sure = true;
+      if (!told) { best.verdict = 'bleed'; best.from = Math.round((last ? k - 500 : k) * BLEED_FRAME_MS / 1000); best.ratioDb = hit.level; }
+    }
+    last = hit;
+  }
+  /* two people who often talk at the same moments look like a leak to the older tests.
+     If nothing at all follows the other voice, it is none. */
+  if (told && !sure && best.ratioDb < -22 && f && f.r && f.r < 0.3) { best.verdict = 'clean'; best.from = 0; }
   return best;
 }
 const fromText = function(r) { return r && r.from ? ' from about ' + fmtTime(r.from) : ''; };
@@ -1035,7 +1079,7 @@ const fromText = function(r) { return r && r.from ? ' from about ' + fmtTime(r.f
    If that does not stop it, the volume goes back to normal (turning it
    down is not the answer) and the person is told what to change.
    ============================================================ */
-const VOL_MAX_CUT = 10, VOL_FLOOR = 0.012;       // dB; quietest speech level we allow
+const VOL_MAX_CUT = 14, VOL_FLOOR = 0.012;       // dB; quietest speech level we allow
 let vol = { cut: 0, leak0: null, off: false, why: '' };
 function volGain() { return Math.pow(10, -vol.cut / 20); }
 function applyVolume() {
@@ -1055,10 +1099,10 @@ function turnDown(r) {
   if (vol.cut >= room - 1) {
     vol.off = true;
     vol.why = vol.cut >= 6 && vol.leak0 - leak < 0.4 * vol.cut ? 'room' : 'loud';
-    if (!isRecording) { vol.cut = 0; applyVolume(); }
+    if (!isRecording && r.ratioDb > LEAK_BAD_DB) { vol.cut = 0; applyVolume(); }       // it helped enough: keep it
     return false;
   }
-  vol.cut = Math.min(room, vol.cut + Math.max(4, Math.min(8, r.ratioDb + 36)));
+  vol.cut = Math.min(room, vol.cut + Math.max(4, Math.min(8, r.ratioDb + 40)));
   applyVolume();
   return true;
 }
@@ -1109,6 +1153,8 @@ function mySetupItems() {
   else if (b === 'warn') items.push({ key: 'leak', state: 'ok', text: liveBleed.heard >= 20 ? 'Leak could not be measured clearly \u2014 keep the volume low' : 'Faint leak only \u2014 keep the volume low' });
   else if (b === 'bad') items.push({ key: 'leak', state: 'bad', text: other + '\u2019s voice is reaching this mic \u2014 ' + leakAdvice() });
   else items.push({ key: 'leak', state: 'wait', text: 'Leak check: both of you say a few sentences' });
+  /* holds Record back for a minute; some phones have no mic setting, so after that it only warns */
+  if (micLoud.bad) items.push({ key: 'level', state: Date.now() - micLoud.first < 60000 ? 'bad' : 'ok', text: LOUD_TEXT });
   return items;
 }
 function leakAdvice() {
@@ -1204,7 +1250,8 @@ function renderRecordingAlarm(mine, theirs) {
   var themBad = theirs.some(function(i) { return i.key === 'leak' && i.state === 'bad'; });
   var micBad = mine.filter(function(i) { return i.key === 'mic' && i.state === 'bad'; })[0];
   var micThem = theirs.some(function(i) { return i.key === 'mic' && i.state === 'bad'; });
-  if (!isRecording || gateOff() || (!meBad && !themBad && !micBad && !micThem)) { if (a) a.style.display = 'none'; return; }
+  var loudMe = micLoud.bad, loudThem = theirs.some(function(i) { return i.key === 'level'; });
+  if (!isRecording || gateOff() || (!meBad && !themBad && !micBad && !micThem && !loudMe && !loudThem)) { if (a) a.style.display = 'none'; return; }
   if (!a) {
     a = document.createElement('div'); a.id = 'leakAlarm';
     a.style.cssText = 'margin:10px 0;padding:12px;border-radius:var(--radius-sm);background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.5);color:var(--red);font-weight:600;font-size:14px;line-height:1.5;';
@@ -1212,6 +1259,7 @@ function renderRecordingAlarm(mine, theirs) {
   }
   a.style.display = 'block';
   if (micBad || micThem) { a.textContent = '\u26D4 ' + (micBad ? micBad.text : other + '\u2019s microphone has a problem') + '. Stop, fix it and record again.'; return; }
+  if (!meBad && !themBad) { a.textContent = '\u26A0 ' + (loudMe ? LOUD_TEXT : other + '\u2019s mic is too loud or too close \u2014 ask them to lower the mic volume and move the mic to the side') + '.'; return; }
   a.textContent = '\u26D4 Leak detected \u2014 ' + (meBad ? other + '\u2019s voice is reaching YOUR mic' : 'the other voice is reaching ' + other + '\u2019s mic') +
     '. This recording will be rejected: stop, ' + (meBad ? leakAdvice() : 'check the earphones') + ', and record again.';
 }
@@ -1261,14 +1309,27 @@ function setLiveBleedUI(state, text) {
   e.style.background = state === 'bad' ? 'rgba(239,68,68,0.08)' : 'transparent';
   e.textContent = text;
 }
+/* ---- mic too loud: the wave is cut off at the top and cannot be repaired ---- */
+let micLoud = { hits: [], bad: false, first: 0 };
+function watchLoud(b) {
+  var n = 0, now = Date.now(), h = micLoud.hits;
+  for (var i = 0; i < b.length; i++) if (b[i] > 0.985 || b[i] < -0.985) n++;
+  if (n >= 3 && (!h.length || now - h[h.length - 1] > 400)) h.push(now);
+  while (h.length && now - h[0] > 20000) h.shift();
+  var bad = micLoud.bad ? h.some(function(t) { return now - t < 8000; }) : h.length >= 3;      // one cough is no problem
+  if (bad !== micLoud.bad) { micLoud.bad = bad; if (bad && !micLoud.first) micLoud.first = now; renderSetupGate(); }
+}
+const LOUD_TEXT = 'Mic too loud or too close \u2014 set the mic volume to about 60%, turn Mic Boost off, and keep the mic beside your mouth, not in front of it';
 function startLiveBleed() {
   stopLiveBleed();
   if (!meterCtx || !localStream || !remoteStream) return;
   try {
     var la = meterCtx.createAnalyser(), ra = meterCtx.createAnalyser();
     la.fftSize = ra.fftSize = 2048; la.smoothingTimeConstant = ra.smoothingTimeConstant = 0;
-    meterCtx.createMediaStreamSource(localStream).connect(la);
-    meterCtx.createMediaStreamSource(remoteStream).connect(ra);
+    var mic = meterCtx.createMediaStreamSource(localStream), raw = meterCtx.createAnalyser(), rb = new Float32Array(2048);
+    raw.fftSize = 2048; mic.connect(raw);
+    voiceBand(meterCtx, mic, la); voiceBand(meterCtx, meterCtx.createMediaStreamSource(remoteStream), ra);
+    liveBleed.own = 0;
     var bl = new Float32Array(2048), br = new Float32Array(2048);
     var rms = function(b) { var s = 0; for (var i = 0; i < b.length; i++) s += b[i] * b[i]; return Math.sqrt(s / b.length); };
     liveBleed.loc = []; liveBleed.rem = []; liveBleed.tick = 0; liveBleed.heard = 0;
@@ -1276,6 +1337,7 @@ function startLiveBleed() {
     setLiveBleedUI('wait', '\uD83C\uDFA7 Bleed check: talk normally \u2014 it checks whether ' + other + '\u2019s voice reaches your mic');
     liveBleed.timer = setInterval(function() {
       la.getFloatTimeDomainData(bl); ra.getFloatTimeDomainData(br);
+      raw.getFloatTimeDomainData(rb); watchLoud(rb);
       liveBleed.loc.push(rms(bl)); liveBleed.rem.push(rms(br));
       if (liveBleed.loc.length > LIVE_BLEED_FRAMES) { liveBleed.loc.shift(); liveBleed.rem.shift(); }
       if (++liveBleed.tick % 50 === 0) evalLiveBleed(other);      // every 2 s
@@ -1305,12 +1367,24 @@ function evalLiveBleed(other) {
   }
   if (!best) return;
   var verdict = best.db < BLEED_WARN_DB ? 'ok' : best.ratioDb <= LIVE_BLEED_FAINT_DB ? 'warn' : 'bad';
+  /* own voice: remembered for a while, or half a minute of only listening would make the leak look like it */
+  liveBleed.own = Math.max((liveBleed.own || 0) * 0.985, pct(L.slice().sort(function(a, b) { return a - b; }), 0.95));
+  if (verdict !== 'ok') { best.ratioDb = 20 * Math.log10((best.floorLoud + 1e-9) / (liveBleed.own + 1e-9)); verdict = best.ratioDb <= LIVE_BLEED_FAINT_DB ? 'warn' : 'bad'; }
+  var fit = leakFit(L, R, 0, LIVE_BLEED_MAX_LAG, 120, liveBleed.own);
+  if (fit && fit.level > LEAK_FAINT_DB) {
+    verdict = fit.level > LEAK_BAD_DB ? 'bad' : 'warn'; best.db = Math.max(best.db, BLEED_WARN_DB); best.ratioDb = fit.level;
+    best.floorLoud = liveBleed.own * Math.pow(10, fit.level / 20);
+  } else if (verdict !== 'ok' && best.ratioDb < -14) {
+    /* the floor rose with their speech, but nothing in it follows their voice: chance, not a leak */
+    var tries = [0.2, 0.5, 1].map(function(c) { return leakFit(L, R, 0, LIVE_BLEED_MAX_LAG, 120, liveBleed.own, c); }).filter(function(f) { return f && f.r; });
+    if (tries.length && tries.every(function(f) { return f.r < 0.25; })) { verdict = 'ok'; best.db = 0; }
+  }
   /* the leak is judged against this person's own voice, so wait until they have spoken */
   if (verdict === 'bad' && ca && ca.mySpeech.length < 12) {
     if (liveBleed.state !== 'bad') setLiveBleedUI('wait', '\uD83C\uDFA7 Bleed check: now you say a few sentences too');
     return;
   }
-  if (best.db >= BLEED_WARN_DB && best.ratioDb > -34 && turnDown(best)) {
+  if (best.db >= BLEED_WARN_DB && best.ratioDb > -38 && turnDown(best)) {
     liveBleed.loc = []; liveBleed.rem = []; liveBleed.clean = 0;
     setLiveBleedUI('wait', '\uD83D\uDD09 ' + other + '\u2019s voice was reaching your mic, so it was turned down a little. Keep talking \u2014 checking again\u2026');
     return;
@@ -1329,16 +1403,35 @@ function evalLiveBleed(other) {
 function stopLiveBleed() {
   if (liveBleed.timer) { clearInterval(liveBleed.timer); liveBleed.timer = null; }
   liveBleed.loc = []; liveBleed.rem = [];
+  micLoud = { hits: [], bad: false, first: 0 };
   var e = document.getElementById('bleedLive'); if (e) e.style.display = 'none';
 }
 
+/* Mains hum and fan noise can be louder than a leaked voice and hide it. So the
+   meters listen only to 400-3400 Hz, where speech is. The recording itself is
+   never filtered. */
+function voiceBand(ctx, src, dest) {
+  var a = ctx.createBiquadFilter(), b = ctx.createBiquadFilter(), c = ctx.createBiquadFilter();
+  a.type = b.type = 'highpass'; a.frequency.value = b.frequency.value = 400; a.Q.value = -5.33; b.Q.value = 2.32;     // 4th order, flat
+  c.type = 'lowpass'; c.frequency.value = 3400; c.Q.value = -3.01;
+  src.connect(a); a.connect(b); b.connect(c); c.connect(dest);
+}
 function localEnvelopeFrom(samples, sampleRate) {
-  var step = Math.max(1, Math.round(sampleRate * BLEED_FRAME_MS / 1000));
-  var out = [];
-  for (var i = 0; i + step <= samples.length; i += step) {
-    var s = 0;
-    for (var j = i; j < i + step; j++) s += samples[j] * samples[j];
-    out.push(Math.sqrt(s / step));
+  var frame = Math.round(sampleRate * BLEED_FRAME_MS / 1000), out = [], K = [];
+  [[1, 400, 0.5412], [1, 400, 1.3066], [0, 3400, 0.7071]].forEach(function(f) {          // the same three filters
+    var w = 2 * Math.PI * f[1] / sampleRate, al = Math.sin(w) / (2 * f[2]), c = Math.cos(w), g = 1 + al, k = f[0] ? (1 + c) / 2 : (1 - c) / 2;
+    K.push([k / g, (f[0] ? -2 * k : 2 * k) / g, -2 * c / g, (1 - al) / g]);
+  });
+  var A = K[0], B = K[1], C = K[2], p1 = 0, p2 = 0, q1 = 0, q2 = 0, r1 = 0, r2 = 0;
+  for (var i = 0; i + frame <= samples.length; i += frame) {
+    var sum = 0;
+    for (var j = i; j < i + frame; j++) {
+      var x = samples[j], y = A[0] * x + p1; p1 = A[1] * x - A[2] * y + p2; p2 = A[0] * x - A[3] * y;
+      x = y; y = B[0] * x + q1; q1 = B[1] * x - B[2] * y + q2; q2 = B[0] * x - B[3] * y;
+      x = y; y = C[0] * x + r1; r1 = C[1] * x - C[2] * y + r2; r2 = C[0] * x - C[3] * y;
+      sum += y * y;
+    }
+    out.push(Math.sqrt(sum / frame));
   }
   return out;
 }
